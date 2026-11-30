@@ -126,3 +126,13 @@ Genera el paquete optimizado en la carpeta `dist/` listo para ser servido en Ver
 - `GET /api/telemetry/` — Consulta de registros históricos de telemetría.
 - `POST /api/modules/<id>/telemetry/` — Inyección y persistencia de lecturas de sensores.
 - `POST /api/chat/` — Consultoría agronómica inteligente con FloraBot IA (contexto de planta y telemetría viva).
+
+---
+
+## 🤖 Declaración de Uso de IA Generativa
+
+- **Apoyo al desarrollo:** Se emplearon herramientas de IA generativa como asistencia para diseño de interfaz, optimización de animaciones en Three.js / Chart.js y documentación. Todo el código fue revisado, ajustado y validado por **Alexander Cortés** y **Angelo Zamora**.
+- **URLs de Producción:**
+  - **Frontend Web:** https://smart-garden-web-react.vercel.app/
+  - **Backend API & Swagger:** https://smart-garden-api-django.vercel.app/api/docs/
+  - **Video Demostrativo:** https://youtu.be/H4_iMv4RKBg
