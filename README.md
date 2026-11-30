@@ -3,6 +3,8 @@
 Portal web interactivo para la supervisión y gestión de cultivos botánicos inteligentes, desarrollado con **React + Vite**, **Three.js (WebGL)**, **Tailwind CSS**, **Lucide Icons** y **Chart.js**. Consume la API REST de **SmartGarden API-Django** y se sincroniza en tiempo real (< 30 ms) mediante **Firebase Realtime Database**.
 
 - **URL de Producción (Vercel):** `https://smart-garden-web-react.vercel.app`
+- **Repositorio GitHub (Web-React):** [SmartGarden-Web-React](https://github.com/Vanot751/SmartGarden-Web-React)
+- **Repositorio GitHub (API-Django):** [SmartGarden-API-Django](https://github.com/Vanot751/SmartGarden-API-Django)
 - **Backend API (Django):** `https://smart-garden-api-django.vercel.app`
 
 ---
