@@ -984,6 +984,21 @@
       const humVal = typeof item.humedad === 'number' ? item.humedad : (typeof item.humedadSuelo === 'number' ? item.humedadSuelo : 52.0);
       const rawLuzVal = typeof item.luz === 'number' ? item.luz : (typeof item.luzSolar === 'number' ? item.luzSolar : 78.0);
       const luzVal = rawLuzVal > 100 ? Math.min(100, Math.round(rawLuzVal / 10)) : rawLuzVal;
+      const sourceActuators = item.actuadores && typeof item.actuadores === 'object' ? item.actuadores : {};
+      const previousActuators = prevActuators || {
+        bombaAgua: false,
+        nebulizador: false,
+        dosisRiegoMl: 100,
+        paradaEmergencia: false
+      };
+      const bombaAgua = typeof item.bomba_agua === 'boolean'
+        ? item.bomba_agua
+        : (typeof sourceActuators.bomba_agua === 'boolean'
+          ? sourceActuators.bomba_agua
+          : (typeof sourceActuators.bombaAgua === 'boolean' ? sourceActuators.bombaAgua : item.bombaAgua));
+      const nebulizador = typeof item.nebulizador === 'boolean'
+        ? item.nebulizador
+        : (typeof sourceActuators.nebulizador === 'boolean' ? sourceActuators.nebulizador : undefined);
 
       return {
         nodo: item.module ? `Módulo IoT #${item.module}` : 'nodo_central_01',
@@ -994,11 +1009,11 @@
           humedadSuelo: humVal,
           luzSolar: luzVal
         },
-        actuadores: prevActuators || {
-          bombaAgua: false,
-          nebulizador: false,
-          dosisRiegoMl: 100,
-          paradaEmergencia: false
+        actuadores: {
+          ...previousActuators,
+          ...sourceActuators,
+          ...(typeof bombaAgua === 'boolean' ? { bombaAgua } : {}),
+          ...(typeof nebulizador === 'boolean' ? { nebulizador } : {})
         },
         timestamp: item.timestamp || new Date().toISOString()
       };
@@ -1039,6 +1054,9 @@
         timestamp: parsed.timestamp,
         label,
         temperatura: Number(parsed.sensores.temperatura.toFixed(1)),
+        humedadAmbiente: typeof parsed.sensores.humedadAmbiente === 'number'
+          ? Number(parsed.sensores.humedadAmbiente.toFixed(1))
+          : null,
         humedadSuelo: Number(parsed.sensores.humedadSuelo.toFixed(1)),
         luzSolar: Number(parsed.sensores.luzSolar.toFixed(1))
       };
@@ -1309,6 +1327,11 @@
     function getActivePlantActuators() {
       const selectedPlant = getSelectedPlant();
       const plantKey = String(selectedPlant?.id || 'default');
+      const moduleId = getPlantModuleId(selectedPlant);
+      const telemetry = moduleId
+        ? state.telemetryByModule[String(moduleId)] || state.telemetry
+        : state.telemetry;
+      const telemetryActuators = telemetry?.actuadores || {};
       const saved = state.actuatorsByPlantId[plantKey] || {
         bombaAgua: false,
         nebulizador: false,
@@ -1317,8 +1340,16 @@
       return {
         ...saved,
         paradaEmergencia: Boolean(state.isGlobalEmergencyStop),
-        bombaAgua: state.isGlobalEmergencyStop ? false : Boolean(saved.bombaAgua),
-        nebulizador: state.isGlobalEmergencyStop ? false : Boolean(saved.nebulizador)
+        bombaAgua: state.isGlobalEmergencyStop
+          ? false
+          : typeof telemetryActuators.bombaAgua === 'boolean'
+            ? telemetryActuators.bombaAgua
+            : Boolean(saved.bombaAgua),
+        nebulizador: state.isGlobalEmergencyStop
+          ? false
+          : typeof telemetryActuators.nebulizador === 'boolean'
+            ? telemetryActuators.nebulizador
+            : Boolean(saved.nebulizador)
       };
     }
 
@@ -2603,9 +2634,32 @@
       const moduleLogs = (modId && Array.isArray(state.telemetryHistoryByModule[String(modId)]))
         ? state.telemetryHistoryByModule[String(modId)]
         : [];
-      const basePoints = Array.isArray(state.historyData?.historial) ? state.historyData.historial : [];
+      const basePoints = Array.isArray(state.historyData?.historial)
+        ? state.historyData.historial.map((item) => {
+          const parsed = parseTelemetryItem(item || {});
+          return {
+            ...item,
+            label: item?.label || formatLogAsHistoryPoint(item || {}).label,
+            temperatura: typeof item?.temperatura === 'number' ? item.temperatura : parsed.sensores.temperatura,
+            humedadAmbiente: typeof item?.humedad_ambiente === 'number'
+              ? item.humedad_ambiente
+              : parsed.sensores.humedadAmbiente,
+            humedadSuelo: typeof item?.humedad === 'number'
+              ? item.humedad
+              : typeof item?.humedadSuelo === 'number'
+                ? item.humedadSuelo
+                : parsed.sensores.humedadSuelo,
+            luzSolar: typeof item?.luz === 'number'
+              ? item.luz
+              : typeof item?.luzSolar === 'number'
+                ? item.luzSolar
+                : parsed.sensores.luzSolar
+          };
+        })
+        : [];
       const effSensors = getEffectiveTelemetry()?.sensores || {
         temperatura: 26.4,
+        humedadAmbiente: null,
         humedadSuelo: 52,
         luzSolar: 78
       };
@@ -2613,6 +2667,9 @@
       const livePoint = {
         label: 'Ahora',
         temperatura: Number(Number(effSensors.temperatura ?? 26.4).toFixed(1)),
+        humedadAmbiente: typeof effSensors.humedadAmbiente === 'number'
+          ? Number(effSensors.humedadAmbiente.toFixed(1))
+          : null,
         humedadSuelo: Number(Number(effSensors.humedadSuelo ?? 52).toFixed(1)),
         luzSolar: Number(Number(effSensors.luzSolar ?? 78).toFixed(1))
       };
@@ -2632,6 +2689,7 @@
       return {
         labels: combined.map((p) => p.label),
         temps: combined.map((p) => p.temperatura),
+        ambientHums: combined.map((p) => p.humedadAmbiente),
         hums: combined.map((p) => p.humedadSuelo),
         lights: combined.map((p) => p.luzSolar),
         maxTemp,
@@ -2643,7 +2701,7 @@
       const canvas = document.getElementById('historyChart');
       if (!canvas) return;
 
-      const { labels, temps, hums, lights, maxTemp, minHum } = buildChartSeries();
+      const { labels, temps, ambientHums, hums, lights, maxTemp, minHum } = buildChartSeries();
       if (labels.length === 0) return;
 
       const footerMaxTemp = document.getElementById('chart-footer-max-temp');
@@ -2662,11 +2720,12 @@
         state.chartInstance.data.labels = labels;
         state.chartInstance.data.datasets[0].data = temps;
         state.chartInstance.data.datasets[1].data = hums;
-        state.chartInstance.data.datasets[2].data = lights;
-        state.chartInstance.data.datasets[3].label = maxTempLabel;
-        state.chartInstance.data.datasets[3].data = labels.map(() => maxTemp);
-        state.chartInstance.data.datasets[4].label = minHumLabel;
-        state.chartInstance.data.datasets[4].data = labels.map(() => minHum);
+        state.chartInstance.data.datasets[2].data = ambientHums;
+        state.chartInstance.data.datasets[3].data = lights;
+        state.chartInstance.data.datasets[4].label = maxTempLabel;
+        state.chartInstance.data.datasets[4].data = labels.map(() => maxTemp);
+        state.chartInstance.data.datasets[5].label = minHumLabel;
+        state.chartInstance.data.datasets[5].data = labels.map(() => minHum);
         state.chartInstance.update('none');
         return;
       }
@@ -2717,6 +2776,22 @@
               tension: 0.35,
               pointRadius: 3.5,
               pointHoverRadius: 6,
+              yAxisID: 'y'
+            },
+            {
+              label: 'Humedad Ambiente (%)',
+              data: ambientHums,
+              borderColor: '#22C55E',
+              backgroundColor: 'rgba(34, 197, 94, 0.10)',
+              pointBackgroundColor: '#22C55E',
+              pointBorderColor: isOled ? '#121212' : '#FFFFFF',
+              pointBorderWidth: 1.5,
+              pointStyle: 'rect',
+              borderWidth: 2.5,
+              tension: 0.35,
+              pointRadius: 3.5,
+              pointHoverRadius: 6,
+              spanGaps: false,
               yAxisID: 'y'
             },
             {
@@ -2781,7 +2856,7 @@
                 font: { size: 12.5, family: 'Plus Jakarta Sans', weight: '600' },
                 generateLabels: (chart) => {
                   return chart.data.datasets.map((ds, i) => {
-                    const isThreshold = i >= 3;
+                    const isThreshold = i >= 4;
                     return {
                       text: ds.label,
                       fillStyle: isThreshold ? 'transparent' : ds.borderColor,
