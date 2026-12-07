@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { 
   Sprout, 
@@ -22,13 +22,113 @@ import api from '../api/axiosConfig';
 import { useTheme } from '../context/ThemeContext';
 import ControlPanel from '../components/ControlPanel';
 import FloraBotWidget from '../components/FloraBotWidget';
-import { rtdb, ref, onValue, set as firebaseSet } from '../api/firebase';
+
+const DEFAULT_SENSORS = { temperatura: 26.4, humedadSuelo: 52, luzSolar: 78 };
+const DEFAULT_ACTUATORS = {
+  bombaAgua: false,
+  nebulizador: false,
+  dosisRiegoMl: 100,
+  paradaEmergencia: false,
+};
+
+const firstNumber = (...values) =>
+  values.find((value) => typeof value === 'number' && Number.isFinite(value));
+
+const firstBoolean = (...values) =>
+  values.find((value) => typeof value === 'boolean');
+
+function getLatestTelemetryRecord(rawData) {
+  const records = Array.isArray(rawData)
+    ? rawData
+    : Array.isArray(rawData?.results) ? rawData.results : null;
+  if (!records) return rawData;
+  if (records.length === 0) return null;
+
+  const timestampedRecords = records
+    .filter((record) => record && typeof record === 'object')
+    .map((record) => ({
+      record,
+      timestamp: typeof record.timestamp === 'number'
+        ? record.timestamp
+        : Date.parse(record.timestamp),
+    }))
+    .filter(({ timestamp }) => Number.isFinite(timestamp));
+
+  if (timestampedRecords.length === 0) {
+    const error = new Error('La API devolvió telemetría sin timestamps válidos.');
+    error.code = 'INVALID_TELEMETRY_TIMESTAMP';
+    throw error;
+  }
+
+  return timestampedRecords.reduce((latest, current) =>
+    current.timestamp > latest.timestamp ? current : latest
+  ).record;
+}
+
+function normalizeTelemetry(data, previous) {
+  const sourceSensors = data?.sensores || {};
+  const sourceActuators = data?.actuadores || {};
+  const previousSensors = previous?.sensores || {};
+  const legacyLight = firstNumber(sourceSensors.luz, data?.luz);
+  const normalizedLegacyLight = legacyLight === undefined
+    ? undefined
+    : legacyLight > 100 ? Math.min(100, Math.round(legacyLight / 10)) : legacyLight;
+  const bombaAgua = firstBoolean(
+    data?.bomba_agua,
+    sourceActuators.bomba_agua,
+    sourceActuators.bombaAgua,
+    data?.bombaAgua
+  );
+  const nebulizador = firstBoolean(
+    data?.nebulizador,
+    sourceActuators.nebulizador
+  );
+
+  return {
+    ...data,
+    nodo: data?.nodo || (data?.module ? `Módulo IoT #${data.module}` : previous?.nodo) || 'nodo_central_01',
+    moduleId: data?.moduleId ?? data?.module ?? previous?.moduleId ?? 1,
+    sensores: {
+      temperatura: firstNumber(sourceSensors.temperatura, data?.temperatura, previousSensors.temperatura, DEFAULT_SENSORS.temperatura),
+      humedadAmbiente: firstNumber(
+        data?.humedad_ambiente,
+        sourceSensors.humedadAmbiente,
+        data?.humedadAmbiente,
+        previousSensors.humedadAmbiente
+      ) ?? null,
+      humedadSuelo: firstNumber(
+        data?.humedad,
+        sourceSensors.humedadSuelo,
+        data?.humedadSuelo,
+        sourceSensors.humedad,
+        previousSensors.humedadSuelo,
+        DEFAULT_SENSORS.humedadSuelo
+      ),
+      luzSolar: firstNumber(
+        data?.luz,
+        sourceSensors.luzSolar,
+        data?.luzSolar,
+        normalizedLegacyLight,
+        previousSensors.luzSolar,
+        DEFAULT_SENSORS.luzSolar
+      ),
+    },
+    actuadores: {
+      ...(previous?.actuadores || {}),
+      ...sourceActuators,
+      ...(bombaAgua !== undefined ? { bombaAgua } : {}),
+      ...(nebulizador !== undefined ? { nebulizador } : {}),
+    },
+    timestamp: data?.timestamp || new Date().toISOString(),
+  };
+}
 
 export default function Dashboard() {
   const navigate = useNavigate();
   const { isOled, toggleTheme } = useTheme();
 
   const [telemetry, setTelemetry] = useState(null);
+  const telemetryRequestInFlight = useRef(false);
   const [loading, setLoading] = useState(true);
   const [isSpinning, setIsSpinning] = useState(false);
   const [error, setError] = useState(null);
@@ -53,78 +153,41 @@ export default function Dashboard() {
 
   // Consulta GET a /api/telemetry/ con Bearer Token
   const fetchTelemetry = useCallback(async () => {
+    if (telemetryRequestInFlight.current) return;
+    telemetryRequestInFlight.current = true;
     setError(null);
 
     try {
       const response = await api.get('/api/telemetry/');
       const rawData = response.data;
+      const latest = getLatestTelemetryRecord(rawData);
 
-      setTelemetry((prevTelemetry) => {
-        let parsed = rawData;
-        const prevActuators = prevTelemetry?.actuadores || {
-          bombaAgua: false,
-          nebulizador: false,
-          dosisRiegoMl: 100,
-          paradaEmergencia: false,
-        };
-
-        // Soporte inteligente para la telemetría paginada del backend { count, results: [...] }
-        if (rawData && rawData.results && Array.isArray(rawData.results)) {
-          const latest = rawData.results[0] || {};
-          const tempVal = typeof latest.temperatura === 'number' ? latest.temperatura : 26.4;
-          const humVal = typeof latest.humedad === 'number' ? latest.humedad : (typeof latest.humedadSuelo === 'number' ? latest.humedadSuelo : 52.0);
-          const rawLuzVal = typeof latest.luz === 'number' ? latest.luz : (typeof latest.luzSolar === 'number' ? latest.luzSolar : 78.0);
-          const luzVal = rawLuzVal > 100 ? Math.min(100, Math.round(rawLuzVal / 10)) : rawLuzVal;
-
-          parsed = {
-            nodo: latest.module ? `Módulo IoT #${latest.module}` : 'nodo_central_01',
-            moduleId: latest.module || 1,
-            sensores: {
-              temperatura: tempVal,
-              humedadSuelo: humVal,
-              luzSolar: luzVal,
-            },
-            actuadores: prevActuators,
-            timestamp: latest.timestamp || new Date().toISOString(),
-            rawResults: rawData.results,
-          };
-        } else if (rawData && typeof rawData.temperatura === 'number' && !rawData.sensores) {
-          // Objeto plano de telemetría
-          const tempVal = rawData.temperatura;
-          const humVal = typeof rawData.humedad === 'number' ? rawData.humedad : (rawData.humedadSuelo || 52.0);
-          const rawLuzVal = typeof rawData.luz === 'number' ? rawData.luz : (rawData.luzSolar || 78.0);
-          const luzVal = rawLuzVal > 100 ? Math.min(100, Math.round(rawLuzVal / 10)) : rawLuzVal;
-
-          parsed = {
-            nodo: rawData.module ? `Módulo IoT #${rawData.module}` : 'nodo_central_01',
-            sensores: {
-              temperatura: tempVal,
-              humedadSuelo: humVal,
-              luzSolar: luzVal,
-            },
-            actuadores: prevActuators,
-            timestamp: rawData.timestamp || new Date().toISOString(),
-          };
-        }
-        return parsed;
-      });
+      if (latest) {
+        setTelemetry((prevTelemetry) => ({
+          ...normalizeTelemetry(latest, prevTelemetry),
+          ...(Array.isArray(rawData?.results) ? { rawResults: rawData.results } : {}),
+        }));
+      }
 
       setLastUpdated(new Date().toLocaleTimeString());
     } catch (err) {
       console.warn('[SmartGarden API Sync Fallback]', err);
-      if (err.response && err.response.status !== 401) {
+      if (err.code === 'INVALID_TELEMETRY_TIMESTAMP') {
+        setError(err.message);
+      } else if (err.response && err.response.status !== 401) {
         setError(`Error del servidor (${err.response.status}) al obtener telemetría.`);
       } else if (!err.response) {
         setTelemetry((prev) => {
           if (prev) return prev;
           return {
-            sensores: { temperatura: 26.4, humedadSuelo: 52, luzSolar: 78 },
-            actuadores: { bombaAgua: false, nebulizador: false, dosisRiegoMl: 100, paradaEmergencia: false }
+            sensores: { ...DEFAULT_SENSORS, humedadAmbiente: null },
+            actuadores: {},
           };
         });
         setLastUpdated(new Date().toLocaleTimeString());
       }
     } finally {
+      telemetryRequestInFlight.current = false;
       setLoading(false);
     }
   }, []);
@@ -194,56 +257,15 @@ export default function Dashboard() {
     return { status: 'optimo', badgeClass: 'bg-[#2ECC71] text-white', label: '🟢 Óptimo' };
   };
 
-  // Sincronización instantánea por WebSockets con Firebase Realtime Database (< 50ms)
-  useEffect(() => {
-    try {
-      const telemetryRef = ref(rtdb, 'telemetria/actual');
-      const unsubscribe = onValue(telemetryRef, (snapshot) => {
-        const data = snapshot.val();
-        if (data) {
-          setTelemetry((prev) => {
-            const prevActuators = prev?.actuadores || {
-              bombaAgua: false,
-              nebulizador: false,
-              dosisRiegoMl: 100,
-              paradaEmergencia: false,
-            };
-            const tempVal = typeof data.temperatura === 'number' ? data.temperatura : (prev?.sensores?.temperatura ?? 26.4);
-            const humVal = typeof data.humedad === 'number' ? data.humedad : (typeof data.humedadSuelo === 'number' ? data.humedadSuelo : (prev?.sensores?.humedadSuelo ?? 52.0));
-            const rawLuzVal = typeof data.luz === 'number' ? data.luz : (typeof data.luzSolar === 'number' ? data.luzSolar : (prev?.sensores?.luzSolar ?? 78.0));
-            const luzVal = rawLuzVal > 100 ? Math.min(100, Math.round(rawLuzVal / 10)) : rawLuzVal;
-
-            return {
-              ...prev,
-              nodo: data.nodo || (prev?.nodo ?? 'Módulo IoT #1'),
-              moduleId: data.moduleId || (prev?.moduleId ?? 1),
-              sensores: {
-                temperatura: tempVal,
-                humedadSuelo: humVal,
-                luzSolar: luzVal,
-              },
-              actuadores: data.actuadores ? { ...prevActuators, ...data.actuadores } : prevActuators,
-              timestamp: data.timestamp || new Date().toISOString(),
-            };
-          });
-          setLastUpdated(new Date().toLocaleTimeString());
-        }
-      });
-      return () => unsubscribe();
-    } catch (e) {
-      console.warn('[Firebase Realtime Sync Error]', e);
-    }
-  }, []);
-
   useEffect(() => {
     fetchTelemetry();
     fetchUserPlants();
-    // Sondeo de respaldo (10s) mientras la pestaña esté visible
+    // Sondeo de telemetría Django cada 5 segundos mientras la pestaña esté visible.
     const interval = setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         fetchTelemetry();
       }
-    }, 10000);
+    }, 5000);
     return () => clearInterval(interval);
   }, [fetchTelemetry, fetchUserPlants]);
 
@@ -256,34 +278,10 @@ export default function Dashboard() {
     navigate('/login', { replace: true });
   };
 
-  // Actualización optimista de actuadores desde ControlPanel
-  const handleActuatorUpdate = (updatedActuators) => {
-    setTelemetry((prev) => {
-      const currentSensors = prev?.sensores || { temperatura: 26.4, humedadSuelo: 52, luzSolar: 78 };
-      const currentActuators = prev?.actuadores || {};
-      const newActuators = { ...currentActuators, ...updatedActuators };
-
-      try {
-        firebaseSet(ref(rtdb, 'telemetria/actual/actuadores'), newActuators);
-      } catch (e) {
-        console.warn('[Firebase Actuators Sync]', e);
-      }
-
-      return {
-        ...prev,
-        sensores: currentSensors,
-        actuadores: newActuators
-      };
-    });
-  };
-
   const operator = localStorage.getItem('operator_user') || 'Operador';
   const sensors = telemetry?.sensores || telemetry || {};
   const actuators = telemetry?.actuadores || {
-    bombaAgua: false,
-    nebulizador: false,
-    dosisRiegoMl: 100,
-    paradaEmergencia: false,
+    ...DEFAULT_ACTUATORS,
   };
   const selectedPlant = userPlants.find((plant) => plant.id === selectedPlantId);
   const selectedProfile = {
@@ -293,6 +291,7 @@ export default function Dashboard() {
   };
 
   const temp = typeof sensors.temperatura === 'number' ? sensors.temperatura : 26.4;
+  const ambientHumidity = typeof sensors.humedadAmbiente === 'number' ? sensors.humedadAmbiente : null;
   const humidity = typeof sensors.humedadSuelo === 'number' ? sensors.humedadSuelo : 52;
   const light = typeof sensors.luzSolar === 'number' ? sensors.luzSolar : 78;
 
@@ -438,7 +437,7 @@ export default function Dashboard() {
               </div>
               <div className="flex items-center gap-1 pl-2.5">
                 <span className="text-[#E65100]">⚡</span>
-                <span>{isEmergencyActive ? 'Bloqueados' : `${Number(actuators.bombaAgua) + Number(actuators.nebulizador)} activos`}</span>
+                <span>{isEmergencyActive ? 'Bloqueados' : `${Number(actuators.bombaAgua === true) + Number(actuators.nebulizador === true)} activos`}</span>
               </div>
             </div>
           </div>
@@ -695,8 +694,8 @@ export default function Dashboard() {
 
         {/* Rejilla de Sensores */}
         {loading && !telemetry ? (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            {[1, 2, 3].map((i) => (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
+            {[1, 2, 3, 4].map((i) => (
               <div 
                 key={i} 
                 className={`rounded-3xl p-6 h-56 animate-pulse border ${
@@ -706,7 +705,7 @@ export default function Dashboard() {
             ))}
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
             
             {/* Tarjeta 1: Temperatura (TMP36) */}
             <div className={`rounded-3xl p-6 border shadow-xs transition-all duration-300 flex flex-col justify-between ${
@@ -749,6 +748,47 @@ export default function Dashboard() {
               }`}>
                 <span>Sensor TMP36 (Pin A0)</span>
                 <span>Máx: {selectedProfile.maxTemp}°C</span>
+              </div>
+            </div>
+
+            {/* Tarjeta: Humedad Ambiente */}
+            <div className={`rounded-3xl p-6 border shadow-xs transition-all duration-300 flex flex-col justify-between ${
+              isOled ? 'bg-[#121212] border-[#153D2C]' : 'bg-[#F0FFF4] border-[#C6F6D5]'
+            }`}>
+              <div>
+                <div className="flex items-center justify-between mb-4">
+                  <div className={`w-12 h-12 rounded-2xl flex items-center justify-center ${
+                    isOled ? 'bg-[#153D2C] text-[#68D391]' : 'bg-[#C6F6D5] text-[#25855A]'
+                  }`}>
+                    <Droplet className="w-6 h-6" />
+                  </div>
+                  <span className={`px-2.5 py-1 text-[11px] font-bold uppercase rounded-full ${
+                    isOled ? 'bg-[#153D2C] text-[#68D391]' : 'bg-[#C6F6D5] text-[#276749]'
+                  }`}>
+                    Ambiente
+                  </span>
+                </div>
+                <p className={`text-xs font-semibold uppercase tracking-wider ${
+                  isOled ? 'text-[#68D391]' : 'text-[#276749]'
+                }`}>
+                  Humedad Ambiente
+                </p>
+                <div className="flex items-baseline gap-1 mt-1">
+                  <span className={`text-4xl font-extrabold tracking-tight ${
+                    isOled ? 'text-[#C6F6D5]' : 'text-[#22543D]'
+                  }`}>
+                    {ambientHumidity === null ? '—' : Math.round(ambientHumidity)}
+                  </span>
+                  {ambientHumidity !== null && (
+                    <span className={`text-lg font-bold ${isOled ? 'text-[#68D391]' : 'text-[#276749]'}`}>%</span>
+                  )}
+                </div>
+              </div>
+              <div className={`mt-6 pt-4 border-t flex items-center justify-between text-xs ${
+                isOled ? 'border-[#153D2C] text-[#68A982]' : 'border-[#C6F6D5] text-[#276749]'
+              }`}>
+                <span>Sensor ambiental</span>
+                <span>Humedad relativa</span>
               </div>
             </div>
 
@@ -842,7 +882,7 @@ export default function Dashboard() {
         )}
 
         {/* Panel de Actuadores Interactivos */}
-        <ControlPanel actuators={actuators} onUpdate={handleActuatorUpdate} />
+        <ControlPanel actuators={actuators} />
 
         {/* Asistente Botánico Inteligente FloraBot */}
         <FloraBotWidget 

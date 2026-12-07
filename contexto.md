@@ -2,7 +2,9 @@
 
 `Web-React` es exclusivamente el cliente React/Vite de SmartGarden. El
 backend vive en `SmartGarden-API-Django` (`https://smart-garden-api-django.vercel.app`)
-y es la única fuente de verdad para autenticación, módulos, plantas y telemetría.
+y es la fuente de verdad para autenticación, módulos, plantas e historial de
+telemetría. El dashboard obtiene la telemetría en vivo exclusivamente desde
+`GET /api/telemetry/`, con sondeo cada 5 segundos.
 
 ## Flujo de autenticación SimpleJWT
 
@@ -19,7 +21,8 @@ y es la única fuente de verdad para autenticación, módulos, plantas y telemet
 - `POST /api/auth/register/`: creación de nuevas cuentas de usuario.
 - `GET /api/modules/` y `POST /api/modules/`: módulos IoT pertenecientes al usuario autenticado.
 - `GET /api/user-plants/`, `POST /api/user-plants/` y `DELETE /api/user-plants/<id>/`: plantas asignadas a sus módulos.
-- `GET /api/telemetry/?module=<id>` y `POST /api/modules/<id>/telemetry/`: lecturas históricas y en tiempo real del módulo.
+- `GET /api/telemetry/?module=<id>` y `POST /api/modules/<id>/telemetry/`: lecturas históricas e ingesta del módulo. El dashboard sondea `GET /api/telemetry/` cada 5 segundos y escoge el registro de mayor `timestamp`.
+- La respuesta REST usa `temperatura`, `humedad_ambiente`, `humedad`, `luz`, `bomba_agua`, `nebulizador` y `timestamp`.
 - `GET /api/plants/search/?q=<query>`: catálogo botánico de especies y umbrales fisiológicos.
 - `POST /api/chat/`: consultoría agronómica inteligente 24/7 mediante FloraBot IA.
 

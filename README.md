@@ -1,6 +1,6 @@
 # SmartGarden Web — Gemelo Digital 3D y Portal de Supervisión IoT
 
-Portal web interactivo para la supervisión y gestión de cultivos botánicos inteligentes, desarrollado con **React + Vite**, **Three.js (WebGL)**, **Tailwind CSS**, **Lucide Icons** y **Chart.js**. Consume la API REST de **SmartGarden API-Django** y se sincroniza en tiempo real (< 30 ms) mediante **Firebase Realtime Database**.
+Portal web interactivo para la supervisión y gestión de cultivos botánicos inteligentes, desarrollado con **React + Vite**, **Three.js (WebGL)**, **Tailwind CSS**, **Lucide Icons** y **Chart.js**. Consume la API REST de **SmartGarden API-Django**, única fuente de telemetría del dashboard.
 
 - **URL de Producción (Vercel):** `https://smart-garden-web-react.vercel.app`
 - **Repositorio GitHub (Web-React):** [SmartGarden-Web-React](https://github.com/Vanot751/SmartGarden-Web-React)
@@ -26,13 +26,21 @@ Portal web interactivo para la supervisión y gestión de cultivos botánicos in
 - Gráfico de curvas continuas de tendencia fisiológica (Temperatura ambiente, Humedad de suelo y Radiación solar) superpuestas con las líneas punteadas de los umbrales críticos de la especie.
 - Selector interactivo de rango temporal: **Últimas 24 Horas** y **Últimos 7 Días**.
 
-### 4. Aislamiento Multi-Usuario en Tiempo Real (Firebase RTDB)
-- Conexión SSE bidireccional de baja latencia (< 30 ms).
-- **Ruta Aislada por Operador**: Cada usuario escribe y escucha en su propio espacio:
+### 4. Telemetría en Tiempo Real (API-Django)
+- El dashboard consulta `GET /api/telemetry/` al iniciar y sondea cada 5 segundos, sin solicitudes concurrentes.
+- Si la respuesta contiene varios registros, selecciona el de mayor `timestamp`.
+- Los campos REST que alimentan las tarjetas y estados son:
   ```text
-  https://smartgarden-web-react-iot-default-rtdb.firebaseio.com/telemetria/<nombre_usuario>/actual.json
+  {
+    "temperatura": 24.5,
+    "humedad_ambiente": 60,
+    "humedad": 42,
+    "luz": 75,
+    "bomba_agua": false,
+    "nebulizador": true,
+    "timestamp": "2026-12-07T18:20:00Z"
+  }
   ```
-  Garantizando que las demostraciones y simulaciones de un usuario no interfieran con las macetas ni las alertas en el teléfono de otro operador.
 
 ### 5. Gestión de Flota Botánica
 - Conmutador de visualización entre **Vista Completa** (tarjetas expandidas con métricas) y **Vista Compacta** (listado rápido).
@@ -81,8 +89,7 @@ Portal web interactivo para la supervisión y gestión de cultivos botánicos in
 | **Tailwind CSS** | Estilizado responsivo con paleta orgánica y Modo Oscuro OLED |
 | **Chart.js** | Visualización de telemetría histórica y curvas de umbrales |
 | **Marked.js** | Formateador Markdown para respuestas agronómicas estructuradas |
-| **Firebase Realtime Database** | Capa de sincronización reactiva en tiempo real (< 30ms) |
-| **Axios** | Cliente HTTP con interceptores JWT y auto-renovación de token |
+| **Axios** | Cliente HTTP para API-Django, con interceptores JWT y auto-renovación de token |
 
 ---
 
