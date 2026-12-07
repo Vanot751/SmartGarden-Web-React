@@ -14,6 +14,8 @@
   <script src="https://unpkg.com/lucide@latest"></script>
   <!-- Axios CDN -->
   <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
+  <!-- Supabase JavaScript SDK v2 -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <!-- Chart.js CDN -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <!-- Three.js CDN (Gemelo Digital 3D) -->
@@ -410,6 +412,8 @@
       chartInstance: null,
       fleetViewMode: localStorage.getItem('smartgarden_fleet_view_mode') || 'full',
       userPlants: [],
+      simulationsByPlant: {},
+      simulationModuleIdsByPlant: {},
       selectedFleetPlantId: localStorage.getItem('smartgarden_selected_plant') ? parseInt(localStorage.getItem('smartgarden_selected_plant'), 10) : null,
       searchResults: [],
       isSearching: false,
@@ -437,6 +441,42 @@
       telemetryExpanded: localStorage.getItem('smartgarden_telemetry_expanded') === 'true',
       activationNotice: null
     };
+
+    const SUPABASE_URL = 'https://soseftazblikbayvveqm.supabase.co';
+    const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_4ZPh0frwzJLGfd47Gs-e6A_bpk5CcaA';
+    let supabaseClient = null;
+    let telemetryRealtimeChannel = null;
+    let realtimeConnected = false;
+    let historyRequestId = 0;
+
+    function getSupabaseClient() {
+      if (supabaseClient) return supabaseClient;
+      if (!window.supabase?.createClient) {
+        console.warn('No se pudo cargar el SDK de Supabase.');
+        return null;
+      }
+      supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+      return supabaseClient;
+    }
+
+    function cleanupTelemetryRealtimeChannel() {
+      const channel = telemetryRealtimeChannel;
+      telemetryRealtimeChannel = null;
+      realtimeConnected = false;
+      const apiLabel = document.getElementById('nav-api-label');
+      const nodeLabel = document.getElementById('header-node-text');
+      if (apiLabel) {
+        apiLabel.innerText = state.telemetry ? 'API REST: Respaldo' : 'Esperando telemetría';
+      }
+      if (nodeLabel) nodeLabel.innerText = state.telemetry ? 'REST' : 'Esperando';
+      if (channel && supabaseClient) {
+        supabaseClient.removeChannel(channel).catch((err) => {
+          console.warn('No se pudo cerrar el canal de telemetría Supabase:', err);
+        });
+      }
+    }
+
+    window.addEventListener('beforeunload', cleanupTelemetryRealtimeChannel);
 
     // ==========================================
     // INSTANCIA AXIOS CON JWT Y PROTECCIÓN CSRF
@@ -936,6 +976,10 @@
     }
 
     function logout() {
+      cleanupTelemetryRealtimeChannel();
+      if (simulationSyncTimer) clearTimeout(simulationSyncTimer);
+      simulationSyncTimer = null;
+      state.simulation.active = false;
       if (firebaseActuatorsEventSource) {
         try { firebaseActuatorsEventSource.close(); } catch (_) {}
         firebaseActuatorsEventSource = null;
@@ -946,7 +990,19 @@
       state.token = null;
       state.refreshToken = null;
       state.selectedFleetPlantId = null;
+      state.userPlants = [];
+      state.telemetry = null;
+      state.telemetryByModule = {};
+      state.telemetryHistoryByModule = {};
+      state.historyData = null;
+      state.simulationsByPlant = {};
+      state.simulationModuleIdsByPlant = {};
+      state.isSyncingSimulation = false;
+      state.lastLocalSimEdit = 0;
+      telemetryFetchRequestId += 1;
+      telemetryFetchInFlight = false;
       if (state.pollInterval) clearInterval(state.pollInterval);
+      state.pollInterval = null;
       localStorage.removeItem('access_token');
       localStorage.removeItem('refresh_token');
       localStorage.removeItem('smartgarden_selected_plant');
@@ -955,8 +1011,29 @@
     }
 
     function getPlantModuleId(plant) {
-      if (!plant || !plant.module) return null;
-      return typeof plant.module === 'object' ? plant.module.id : plant.module;
+      if (!plant) return null;
+      if (plant.module && typeof plant.module === 'object') return plant.module.id || plant.module_id || null;
+      return plant.module || plant.module_id || null;
+    }
+
+    function getPlantNodeId(plant) {
+      if (!plant) return null;
+      const module = plant.module && typeof plant.module === 'object' ? plant.module : null;
+      return module?.nodo_id || plant.nodo_id || null;
+    }
+
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, (char) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+      })[char]);
+    }
+
+    function canSimulateSelectedPlant() {
+      return Boolean(getSelectedPlant()) && !getPlantNodeId(getSelectedPlant());
     }
 
     function getTelemetryTimestamp(item) {
@@ -977,6 +1054,9 @@
     }
 
     function parseTelemetryItem(item, prevActuators) {
+      const itemModuleId = item.module_id || (
+        item.module && typeof item.module === 'object' ? item.module.id : item.module
+      );
       const tempVal = typeof item.temperatura === 'number' ? item.temperatura : 26.4;
       const ambientHumidity = typeof item.humedad_ambiente === 'number'
         ? item.humedad_ambiente
@@ -1001,8 +1081,8 @@
         : (typeof sourceActuators.nebulizador === 'boolean' ? sourceActuators.nebulizador : undefined);
 
       return {
-        nodo: item.module ? `Módulo IoT #${item.module}` : 'nodo_central_01',
-        moduleId: item.module || 1,
+        nodo: itemModuleId ? `Módulo IoT #${itemModuleId}` : 'nodo_central_01',
+        moduleId: itemModuleId || 1,
         sensores: {
           temperatura: tempVal,
           humedadAmbiente: ambientHumidity,
@@ -1019,16 +1099,8 @@
       };
     }
 
-    function isLocalUserDraggingSimulator() {
-      return Boolean(
-        simulationSyncTimer ||
-        state.isSyncingSimulation ||
-        (Date.now() - state.lastLocalSimEdit <= 1200)
-      );
-    }
-
     function syncSimulatorWithActiveTelemetry() {
-      if (isLocalUserDraggingSimulator()) return;
+      if (state.simulation.active && canSimulateSelectedPlant()) return;
 
       const selectedPlant = getSelectedPlant();
       const selectedModId = getPlantModuleId(selectedPlant);
@@ -1076,32 +1148,47 @@
     }
 
     let telemetryFetchInFlight = false;
+    let telemetryFetchRequestId = 0;
 
     async function fetchTelemetry(showLoading = false) {
       if (!state.token || telemetryFetchInFlight) return;
+      const requestToken = state.token;
+      const selectedModId = getPlantModuleId(getSelectedPlant());
+      if (!selectedModId) {
+        state.telemetry = null;
+        updateTelemetryCardsDOM();
+        renderChart();
+        return;
+      }
+      const requestId = ++telemetryFetchRequestId;
       telemetryFetchInFlight = true;
       try {
-        const res = await api.get('/api/telemetry/', { skipLoading: true });
+        const res = await api.get(`/api/telemetry/?module=${encodeURIComponent(selectedModId)}`, { skipLoading: true });
+        if (
+          state.token !== requestToken ||
+          String(getPlantModuleId(getSelectedPlant())) !== String(selectedModId)
+        ) return;
         let data = res.data;
-        const prevActuators = state.telemetry?.actuadores || {
-          bombaAgua: false,
-          nebulizador: false,
-          dosisRiegoMl: 100,
-          paradaEmergencia: false
-        };
 
         // Soporte inteligente para la telemetría paginada del backend { count, results: [...] }
-        if (data && data.results && Array.isArray(data.results)) {
-          const orderedResults = sortTelemetryNewestFirst(data.results);
+        const telemetryResults = Array.isArray(data) ? data : data?.results;
+        if (Array.isArray(telemetryResults)) {
+          const orderedResults = sortTelemetryNewestFirst(telemetryResults);
           const seenModules = new Set();
           const groupedLogs = {};
 
           for (const item of orderedResults) {
-            if (!item || !item.module) continue;
-            const modKey = String(item.module);
+            const itemModuleId = item?.module_id || (
+              item?.module && typeof item.module === 'object' ? item.module.id : item?.module
+            );
+            if (!item || !itemModuleId) continue;
+            const modKey = String(itemModuleId);
             if (!seenModules.has(modKey)) {
               seenModules.add(modKey);
-              state.telemetryByModule[modKey] = parseTelemetryItem(item, prevActuators);
+              state.telemetryByModule[modKey] = parseTelemetryItem(
+                item,
+                state.telemetryByModule[modKey]?.actuadores
+              );
             }
             if (!groupedLogs[modKey]) groupedLogs[modKey] = [];
             groupedLogs[modKey].push(item);
@@ -1114,42 +1201,28 @@
               .map(formatLogAsHistoryPoint);
           });
 
-          const selectedPlant = getSelectedPlant();
-          const selectedModId = getPlantModuleId(selectedPlant);
-
-          if (selectedModId && (!state.telemetryByModule[String(selectedModId)] || (state.telemetryHistoryByModule[String(selectedModId)]?.length || 0) < 3)) {
-            try {
-              const modRes = await api.get(`/api/telemetry/?module=${selectedModId}`, { skipLoading: true });
-              const modResults = modRes.data?.results || (Array.isArray(modRes.data) ? modRes.data : []);
-              if (modResults.length > 0) {
-                  const orderedModuleResults = sortTelemetryNewestFirst(modResults);
-                  state.telemetryByModule[String(selectedModId)] = parseTelemetryItem(orderedModuleResults[0], prevActuators);
-                  state.telemetryHistoryByModule[String(selectedModId)] = orderedModuleResults
-                  .slice(0, 18)
-                  .reverse()
-                  .map(formatLogAsHistoryPoint);
-              }
-            } catch (modErr) {
-              console.warn('Error consultando telemetría específica del módulo', modErr);
-            }
-          }
-
-          if (selectedModId && seenModules.has(String(selectedModId)) && state.telemetryByModule[String(selectedModId)]) {
+          if (selectedModId && state.telemetryByModule[String(selectedModId)]) {
             data = state.telemetryByModule[String(selectedModId)];
           } else {
-            const latest = orderedResults[0] || {};
-            data = parseTelemetryItem(latest, prevActuators);
+            data = null;
           }
         } else if (data && typeof data.temperatura === 'number' && !data.sensores) {
           // Objeto plano
-          data = parseTelemetryItem(data, prevActuators);
-          if (data.moduleId) {
-            state.telemetryByModule[String(data.moduleId)] = data;
+          const parsed = parseTelemetryItem(data, state.telemetry?.actuadores);
+          const selectedModId = getPlantModuleId(getSelectedPlant());
+          if (parsed.moduleId && selectedModId && String(parsed.moduleId) === String(selectedModId)) {
+            state.telemetryByModule[String(parsed.moduleId)] = parsed;
+            data = parsed;
+          } else {
+            data = null;
           }
+        } else {
+          const selectedModId = getPlantModuleId(getSelectedPlant());
+          data = selectedModId ? state.telemetryByModule[String(selectedModId)] || null : null;
         }
 
         state.telemetry = data;
-        state.lastUpdated = new Date().toLocaleTimeString();
+        if (data) state.lastUpdated = new Date().toLocaleTimeString();
         syncSimulatorWithActiveTelemetry();
         updateSoilColor(getEffectiveTelemetry()?.sensores?.humedadSuelo || 50);
         updateTelemetryCardsDOM();
@@ -1157,22 +1230,112 @@
       } catch (err) {
         console.warn('Error telemetría', err);
       } finally {
-        telemetryFetchInFlight = false;
+        if (requestId === telemetryFetchRequestId) telemetryFetchInFlight = false;
       }
     }
 
     async function fetchHistory(range = state.historyRange) {
       if (!state.token) return;
+      const requestToken = state.token;
       state.historyRange = range;
       updateHistoryRangeControlsDOM();
+      const selectedModId = getPlantModuleId(getSelectedPlant());
+      const requestId = ++historyRequestId;
+      state.historyData = null;
+      if (!selectedModId) {
+        renderChart();
+        return;
+      }
+
       try {
-        const res = await api.get(`/api/telemetry/history/?range=${range}`, { skipLoading: true });
-        state.historyData = res.data;
+        const res = await api.get(`/api/telemetry/?module=${encodeURIComponent(selectedModId)}`, { skipLoading: true });
+        if (requestId !== historyRequestId ||
+            state.token !== requestToken ||
+            String(getPlantModuleId(getSelectedPlant())) !== String(selectedModId)) return;
+        const items = res.data?.results || (Array.isArray(res.data) ? res.data : []);
+        const cutoff = Date.now() - (range === '7d' ? 7 : 1) * 24 * 60 * 60 * 1000;
+        state.telemetryHistoryByModule[String(selectedModId)] = sortTelemetryNewestFirst(items)
+          .filter((item) => {
+            const timestamp = getTelemetryTimestamp(item);
+            return !Number.isFinite(timestamp) || timestamp >= cutoff;
+          })
+          .slice(0, 18)
+          .reverse()
+          .map(formatLogAsHistoryPoint);
         renderChart();
       } catch (err) {
-        console.warn('Error cargando historial desde /api/telemetry/', err);
+        console.warn('Error cargando historial del módulo seleccionado desde /api/telemetry/', err);
         renderChart();
       }
+    }
+
+    function handleTelemetryRealtimeInsert(item) {
+      if (!state.token) return;
+      const moduleId = item?.module_id || (
+        item?.module && typeof item.module === 'object' ? item.module.id : item?.module
+      );
+      if (!moduleId) return;
+      const moduleKey = String(moduleId);
+      if (!state.userPlants.some((plant) => String(getPlantModuleId(plant)) === moduleKey)) return;
+      const parsed = parseTelemetryItem(item, state.telemetryByModule[moduleKey]?.actuadores);
+      state.telemetryByModule[moduleKey] = parsed;
+      appendModuleHistoryLog(moduleKey, item);
+      state.lastUpdated = new Date().toLocaleTimeString();
+
+      const selectedModId = getPlantModuleId(getSelectedPlant());
+      if (selectedModId && String(selectedModId) === moduleKey) {
+        state.telemetry = parsed;
+        syncSimulatorWithActiveTelemetry();
+        updateSoilColor(getEffectiveTelemetry()?.sensores?.humedadSuelo || 50);
+        updateTelemetryCardsDOM();
+        updateTwinDOM();
+      }
+      renderFleetGridDOM();
+      renderChart();
+    }
+
+    function subscribeToUserTelemetry() {
+      cleanupTelemetryRealtimeChannel();
+      if (!state.token) return;
+
+      const moduleIds = [...new Set(state.userPlants
+        .map(getPlantModuleId)
+        .filter((id) => id !== null && id !== undefined)
+        .map((id) => String(id).replace(/[^a-zA-Z0-9_-]/g, ''))
+        .filter(Boolean))];
+      if (moduleIds.length === 0) return;
+      if (moduleIds.length > 100) {
+        console.warn('Supabase Realtime admite hasta 100 módulos por filtro; se usará el sondeo de respaldo.');
+        return;
+      }
+
+      const client = getSupabaseClient();
+      if (!client) return;
+      const channelName = `telemetry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      telemetryRealtimeChannel = client
+        .channel(channelName)
+        .on('postgres_changes', {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'core_telemetrylog',
+          filter: `module_id=in.(${moduleIds.join(',')})`
+        }, (payload) => handleTelemetryRealtimeInsert(payload.new))
+        .subscribe((status, err) => {
+          realtimeConnected = status === 'SUBSCRIBED';
+          const apiLabel = document.getElementById('nav-api-label');
+          const nodeLabel = document.getElementById('header-node-text');
+          if (apiLabel) {
+            apiLabel.innerText = realtimeConnected
+              ? 'Supabase Realtime: Conectado'
+              : state.telemetry ? 'API REST: Respaldo' : 'Esperando telemetría';
+          }
+          if (nodeLabel) {
+            nodeLabel.innerText = realtimeConnected ? 'Realtime' : state.telemetry ? 'REST' : 'Esperando';
+          }
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            console.warn('Supabase Realtime no está disponible; se mantendrá el sondeo de respaldo.', err || status);
+          }
+        });
     }
 
     function updateHistoryRangeControlsDOM() {
@@ -1193,9 +1356,19 @@
 
     async function fetchUserPlants() {
       if (!state.token) return;
+      const requestToken = state.token;
       try {
-        localStorage.removeItem('smartgarden_plant_simulations');
+        cleanupTelemetryRealtimeChannel();
+        state.telemetry = null;
+        state.userPlants = [];
+        state.telemetryByModule = {};
+        state.telemetryHistoryByModule = {};
+        state.historyData = null;
+        state.simulationsByPlant = {};
+        state.simulationModuleIdsByPlant = {};
+        state.simulation.active = false;
         const res = await api.get('/api/user-plants/');
+        if (state.token !== requestToken) return;
         const rawPlants = res.data.results || (Array.isArray(res.data) ? res.data : []);
         state.userPlants = rawPlants.map((plant) => ({
           ...getSavedCatalogDetails(plant.api_species_id),
@@ -1214,6 +1387,7 @@
             state.selectedFleetPlantId = state.userPlants[0].id;
             localStorage.setItem('smartgarden_selected_plant', state.selectedFleetPlantId);
           }
+          restoreSimulationForSelectedPlant();
           syncSimulatorWithActiveTelemetry();
         } else {
           state.selectedFleetPlantId = null;
@@ -1221,11 +1395,14 @@
           state.simulation.active = false;
         }
 
+        subscribeToUserTelemetry();
+        updateSimulationPanelDOM();
         updateSimulatorDOM();
         updateTelemetryCardsDOM();
         renderFleetGridDOM();
         updateTwinDOM();
         await fetchTelemetry(false);
+        await fetchHistory(state.historyRange);
       } catch (err) {
         console.warn('Error flota plantas', err);
       }
@@ -1328,7 +1505,9 @@
       const selectedPlant = getSelectedPlant();
       const plantKey = String(selectedPlant?.id || 'default');
       const moduleId = getPlantModuleId(selectedPlant);
-      const telemetry = state.telemetry || (moduleId ? state.telemetryByModule[String(moduleId)] : null);
+      const telemetry = moduleId
+        ? state.telemetryByModule[String(moduleId)] || state.telemetry
+        : state.telemetry;
       const telemetryActuators = telemetry?.actuadores || {};
       const saved = state.actuatorsByPlantId[plantKey] || {
         bombaAgua: false,
@@ -1354,7 +1533,7 @@
     function getEffectiveTelemetry() {
       const defaultActuators = getActivePlantActuators();
 
-      if (isLocalUserDraggingSimulator()) {
+      if (state.simulation.active && canSimulateSelectedPlant()) {
         return {
           sensores: {
             temperatura: state.simulation.temperatura,
@@ -1371,25 +1550,17 @@
       const selectedModuleTelemetry = selectedModId
         ? state.telemetryByModule[String(selectedModId)]
         : null;
-      const activeTelemetry = state.telemetry || selectedModuleTelemetry;
+      const activeTelemetry = selectedModuleTelemetry || (selectedModId ? state.telemetry : null);
 
       return activeTelemetry ? {
         ...activeTelemetry,
         actuadores: defaultActuators
-      } : {
-        sensores: {
-          temperatura: state.simulation.temperatura ?? 26.4,
-          humedadAmbiente: state.telemetry?.sensores?.humedadAmbiente ?? null,
-          humedadSuelo: state.simulation.humedadSuelo ?? 52,
-          luzSolar: state.simulation.luzSolar ?? 78
-        },
-        actuadores: defaultActuators
-      };
+      } : { sensores: null, actuadores: defaultActuators };
     }
 
     function getPlantTelemetry(plant) {
       const isSelected = plant?.id === state.selectedFleetPlantId;
-      if (isSelected && isLocalUserDraggingSimulator()) {
+      if (isSelected && state.simulation.active && canSimulateSelectedPlant()) {
         return getEffectiveTelemetry();
       }
 
@@ -1398,10 +1569,7 @@
         return state.telemetryByModule[String(modId)];
       }
 
-      return state.telemetry || {
-        sensores: { temperatura: 26.4, humedadAmbiente: null, humedadSuelo: 52, luzSolar: 78 },
-        actuadores: { bombaAgua: false, nebulizador: false, dosisRiegoMl: 100, paradaEmergencia: false }
-      };
+      return isSelected ? state.telemetry : null;
     }
 
     // ==========================================
@@ -1491,20 +1659,27 @@
     }
 
     function selectFleetPlant(plantId) {
+      persistSimulationForSelectedPlant();
+      if (simulationSyncTimer) clearTimeout(simulationSyncTimer);
+      simulationSyncTimer = null;
+      state.isSyncingSimulation = false;
+      state.lastLocalSimEdit = 0;
       state.selectedFleetPlantId = plantId;
       localStorage.setItem('smartgarden_selected_plant', plantId);
       const selectedPlant = getSelectedPlant();
       const selectedModId = getPlantModuleId(selectedPlant);
-      if (selectedModId && state.telemetryByModule[String(selectedModId)]) {
-        state.telemetry = state.telemetryByModule[String(selectedModId)];
-      }
+      state.telemetry = selectedModId ? state.telemetryByModule[String(selectedModId)] || null : null;
+      state.historyData = null;
+      restoreSimulationForSelectedPlant();
       syncSimulatorWithActiveTelemetry();
+      updateSimulationPanelDOM();
       updateTelemetryCardsDOM();
       renderFleetGridDOM();
       updateTwinDOM();
       updateActuatorsDOM();
       renderChart();
       fetchTelemetry(false);
+      fetchHistory(state.historyRange);
     }
 
     function deleteFleetPlant(e, plantId, plantName) {
@@ -1645,8 +1820,10 @@
     let simulationSyncTimer = null;
 
     function updateOptimisticModuleTelemetry() {
+      if (!state.simulation.active || !canSimulateSelectedPlant()) return;
       const selectedPlant = getSelectedPlant();
-      const modId = getPlantModuleId(selectedPlant) || state.telemetry?.moduleId || state.simulationModuleId;
+      const plantKey = String(selectedPlant?.id || 'default');
+      const modId = getPlantModuleId(selectedPlant) || state.simulationModuleIdsByPlant[plantKey];
       if (!modId) return;
 
       const prevActuators = state.telemetry?.actuadores || {
@@ -1674,23 +1851,21 @@
 
     async function resolveSimulationModuleId() {
       const selectedPlant = getSelectedPlant();
-      if (selectedPlant?.module) {
-        return typeof selectedPlant.module === 'object' ? selectedPlant.module.id : selectedPlant.module;
-      }
-      if (state.telemetry?.moduleId) {
-        return state.telemetry.moduleId;
-      }
-      if (state.simulationModuleId) {
-        return state.simulationModuleId;
+      const plantKey = String(selectedPlant?.id || 'default');
+      const linkedModuleId = getPlantModuleId(selectedPlant);
+      if (linkedModuleId) return linkedModuleId;
+      if (state.simulationModuleIdsByPlant[plantKey]) {
+        return state.simulationModuleIdsByPlant[plantKey];
       }
 
       const modulesResponse = await api.get('/api/modules/', { skipLoading: true });
       const ownModules = modulesResponse.data.results || (
         Array.isArray(modulesResponse.data) ? modulesResponse.data : []
       );
-      if (ownModules.length > 0) {
-        state.simulationModuleId = ownModules[0].id;
-        return state.simulationModuleId;
+      const availableModule = ownModules.find((module) => !module.plant);
+      if (availableModule) {
+        state.simulationModuleIdsByPlant[plantKey] = availableModule.id;
+        return availableModule.id;
       }
 
       const mac = crypto.randomUUID().replace(/-/g, '').slice(0, 12).match(/.{2}/g).join(':').toUpperCase();
@@ -1698,17 +1873,23 @@
         mac_address: mac,
         nombre: 'Módulo Central SmartGarden'
       }, { skipLoading: true });
-      state.simulationModuleId = moduleRes.data.id;
-      return state.simulationModuleId;
+      state.simulationModuleIdsByPlant[plantKey] = moduleRes.data.id;
+      return state.simulationModuleIdsByPlant[plantKey];
     }
 
     async function syncSimulatedTelemetryToBackend() {
-      if (!state.token || !state.simulation.active) return;
+      if (!state.token || !state.simulation.active || !canSimulateSelectedPlant()) return;
 
+      const targetPlantId = state.selectedFleetPlantId;
       state.isSyncingSimulation = true;
       try {
         const moduleId = await resolveSimulationModuleId();
-        if (!moduleId || !state.simulation.active) return;
+        if (
+          !moduleId ||
+          !state.simulation.active ||
+          !canSimulateSelectedPlant() ||
+          state.selectedFleetPlantId !== targetPlantId
+        ) return;
 
         const payload = {
           module: moduleId,
@@ -1735,7 +1916,7 @@
         clearTimeout(simulationSyncTimer);
         simulationSyncTimer = null;
       }
-      if (!state.simulation.active) return;
+      if (!state.simulation.active || !canSimulateSelectedPlant()) return;
 
       if (immediate) {
         syncSimulatedTelemetryToBackend();
@@ -1838,6 +2019,7 @@
     let pendingFirebasePayload = null;
 
     async function syncFirebaseOutbound() {
+      if (!state.simulation.active || !canSimulateSelectedPlant()) return;
       const selectedPlant = getSelectedPlant();
       const plantName = selectedPlant ? (selectedPlant.apodo || selectedPlant.nombre_comun || 'Maceta Inteligente') : 'Maceta Inteligente';
       const plantId = selectedPlant ? String(selectedPlant.id) : null;
@@ -1883,9 +2065,11 @@
     }
 
     function setSimulationParam(param, val) {
-      state.simulation.active = true;
+      if (!state.simulation.active || !canSimulateSelectedPlant()) return;
+      const value = Number.parseFloat(val);
+      if (!Number.isFinite(value)) return;
       state.lastLocalSimEdit = Date.now();
-      state.simulation[param] = parseFloat(val);
+      state.simulation[param] = value;
       updateOptimisticModuleTelemetry();
       updateSimulatorDOM();
       updateTelemetryCardsDOM();
@@ -1897,7 +2081,7 @@
     }
 
     function triggerSimulationPreset(preset) {
-      state.simulation.active = true;
+      if (!state.simulation.active || !canSimulateSelectedPlant()) return;
       state.lastLocalSimEdit = Date.now();
       const plant = getSelectedPlant();
       const minH = plant?.humedad_min || 30.0;
@@ -1939,46 +2123,37 @@
       state.isSyncingSimulation = false;
       state.lastLocalSimEdit = 0;
       state.simulation.active = false;
-      localStorage.removeItem('smartgarden_plant_simulations');
+      persistSimulationForSelectedPlant();
+      updateSimulationPanelDOM();
       updateSimulatorDOM();
+      state.telemetry = getPlantModuleId(getSelectedPlant())
+        ? state.telemetryByModule[String(getPlantModuleId(getSelectedPlant()))] || null
+        : null;
+      updateTelemetryCardsDOM();
+      renderFleetGridDOM();
+      updateTwinDOM();
+      renderChart();
       fetchTelemetry(false);
       fetchHistory(state.historyRange);
-    }
-
-    function getSimulationStorage() {
-      try {
-        return JSON.parse(localStorage.getItem('smartgarden_plant_simulations') || '{}');
-      } catch (err) {
-        console.warn('No se pudieron leer las simulaciones guardadas', err);
-        return {};
-      }
     }
 
     function persistSimulationForSelectedPlant() {
       const plantId = state.selectedFleetPlantId;
       if (!plantId) return;
-
-      const simulations = getSimulationStorage();
-      simulations[String(plantId)] = {
+      state.simulationsByPlant[String(plantId)] = {
         active: Boolean(state.simulation.active),
         temperatura: state.simulation.temperatura,
         humedadSuelo: state.simulation.humedadSuelo,
         luzSolar: state.simulation.luzSolar
       };
-      localStorage.setItem('smartgarden_plant_simulations', JSON.stringify(simulations));
-    }
-
-    function removeSimulationForSelectedPlant() {
-      const plantId = state.selectedFleetPlantId;
-      if (!plantId) return;
-
-      const simulations = getSimulationStorage();
-      delete simulations[String(plantId)];
-      localStorage.setItem('smartgarden_plant_simulations', JSON.stringify(simulations));
     }
 
     function restoreSimulationForSelectedPlant() {
-      const saved = getSimulationStorage()[String(state.selectedFleetPlantId)];
+      const saved = state.simulationsByPlant[String(state.selectedFleetPlantId)];
+      if (!canSimulateSelectedPlant()) {
+        state.simulation.active = false;
+        return;
+      }
       if (!saved) {
         state.simulation.active = false;
         state.simulation.temperatura = 26.4;
@@ -1993,25 +2168,143 @@
       state.simulation.luzSolar = Number.isFinite(Number(saved.luzSolar)) ? Number(saved.luzSolar) : 78;
     }
 
+    function toggleSimulationMode(enabled) {
+      if (!canSimulateSelectedPlant()) {
+        state.simulation.active = false;
+        updateSimulationPanelDOM();
+        return;
+      }
+      if (enabled) {
+        const moduleId = getPlantModuleId(getSelectedPlant());
+        const telemetry = moduleId ? state.telemetryByModule[String(moduleId)] : null;
+        if (telemetry?.sensores) {
+          state.simulation.temperatura = telemetry.sensores.temperatura;
+          state.simulation.humedadSuelo = telemetry.sensores.humedadSuelo;
+          state.simulation.luzSolar = telemetry.sensores.luzSolar;
+        }
+      } else {
+        if (simulationSyncTimer) clearTimeout(simulationSyncTimer);
+        simulationSyncTimer = null;
+        state.isSyncingSimulation = false;
+        state.lastLocalSimEdit = 0;
+      }
+      state.simulation.active = Boolean(enabled);
+      persistSimulationForSelectedPlant();
+      updateSimulationPanelDOM();
+      updateSimulatorDOM();
+      updateTelemetryCardsDOM();
+      updateTwinDOM();
+      renderFleetGridDOM();
+      renderChart();
+      if (enabled) {
+        updateOptimisticModuleTelemetry();
+        scheduleSimulationSync(true);
+      } else {
+        state.telemetry = getPlantModuleId(getSelectedPlant())
+          ? state.telemetryByModule[String(getPlantModuleId(getSelectedPlant()))] || null
+          : null;
+        fetchTelemetry(false);
+        fetchHistory(state.historyRange);
+      }
+    }
+
+    function renderSimulationPanel() {
+      const selectedPlant = getSelectedPlant();
+      const nodeId = getPlantNodeId(selectedPlant);
+      const isOled = state.theme === 'oled';
+      const panelStyle = isOled ? 'bg-[#181818] border-[#2A2A2A]' : 'bg-[#FAFAF8] border-[#E8ECE7]';
+
+      if (!selectedPlant) {
+        return `
+          <div class="p-3.5 rounded-2xl border ${panelStyle}">
+            <p class="text-xs font-semibold text-[#718096]">Agrega o selecciona una planta para configurar su telemetría.</p>
+          </div>
+        `;
+      }
+
+      if (nodeId) {
+        const moduleId = getPlantModuleId(selectedPlant);
+        const hasTelemetry = Boolean(moduleId && state.telemetryByModule[String(moduleId)]);
+        return `
+          <div class="p-3.5 rounded-2xl border ${panelStyle}">
+            <div class="flex items-center gap-2 text-xs font-bold">
+              <span class="w-2 h-2 rounded-full bg-[#2ECC71] ${hasTelemetry ? 'animate-pulse' : ''}"></span>
+              <span>${hasTelemetry ? 'Telemetría en vivo del nodo' : 'Esperando datos del nodo'}</span>
+            </div>
+            <p class="mt-1 text-[11px] text-[#718096]">
+              Nodo <strong>${escapeHtml(nodeId)}</strong> · Simulación manual deshabilitada
+            </p>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="p-3.5 rounded-2xl border ${panelStyle}">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5">
+              <i data-lucide="sliders" class="w-3.5 h-3.5 text-[#2ECC71]"></i>
+              <span class="text-xs font-bold uppercase tracking-wide">Modo Simulación (Sliders)</span>
+            </div>
+            <label class="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold">
+              <input id="sim-mode-toggle" type="checkbox" class="sr-only peer"
+                ${state.simulation.active ? 'checked' : ''}
+                onchange="toggleSimulationMode(this.checked)">
+              <span class="relative w-9 h-5 rounded-full bg-gray-300 peer-checked:bg-[#2ECC71] transition-colors after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-4"></span>
+              <span>${state.simulation.active ? 'Activado' : 'Desactivado'}</span>
+            </label>
+          </div>
+          <p class="mt-1 text-[11px] text-[#718096]">
+            ${state.simulation.active ? 'Ajusta los sensores manualmente.' : 'Activa el modo para mostrar los sliders de temperatura, humedad de suelo y luz.'}
+          </p>
+          <div id="sim-sliders-container" class="${state.simulation.active ? 'mt-3 space-y-2' : 'hidden'}">
+            <div class="grid grid-cols-5 gap-1 text-[9.5px]">
+              <button type="button" onclick="triggerSimulationPreset('sequia')" class="py-1 px-1 rounded-lg bg-orange-500/15 text-[#DD6B20] font-bold border border-orange-500/30 cursor-pointer truncate">🌵 Sequía</button>
+              <button type="button" onclick="triggerSimulationPreset('sobrecalentamiento')" class="py-1 px-1 rounded-lg bg-red-500/15 text-[#E53E3E] font-bold border border-red-500/30 cursor-pointer truncate">🔥 Calor</button>
+              <button type="button" onclick="triggerSimulationPreset('helada')" class="py-1 px-1 rounded-lg bg-cyan-500/15 text-[#0284C7] font-bold border border-cyan-500/30 cursor-pointer truncate">❄️ Helada</button>
+              <button type="button" onclick="triggerSimulationPreset('exceso')" class="py-1 px-1 rounded-lg bg-blue-500/15 text-[#2B6CB0] font-bold border border-blue-500/30 cursor-pointer truncate">🌊 Exceso</button>
+              <button type="button" onclick="triggerSimulationPreset('optimo')" class="py-1 px-1 rounded-lg bg-emerald-500/15 text-[#2ECC71] font-bold border border-emerald-500/30 cursor-pointer truncate">🌿 Óptimo</button>
+            </div>
+            <label class="block text-[11px] font-semibold">
+              <span class="flex justify-between"><span class="text-[#718096]">Temperatura:</span><span id="sim-temp-val">${state.simulation.temperatura.toFixed(1)}°C</span></span>
+              <input id="sim-temp-slider" type="range" min="-5" max="45" step="0.5" value="${state.simulation.temperatura}"
+                oninput="setSimulationParam('temperatura', this.value)" class="w-full accent-[#DD6B20] cursor-pointer">
+            </label>
+            <label class="block text-[11px] font-semibold">
+              <span class="flex justify-between"><span class="text-[#718096]">Humedad de suelo:</span><span id="sim-hum-val">${Math.round(state.simulation.humedadSuelo)}%</span></span>
+              <input id="sim-hum-slider" type="range" min="5" max="95" step="1" value="${state.simulation.humedadSuelo}"
+                oninput="setSimulationParam('humedadSuelo', this.value)" class="w-full accent-[#2B6CB0] cursor-pointer">
+            </label>
+            <label class="block text-[11px] font-semibold">
+              <span class="flex justify-between"><span class="text-[#718096]">Luz solar:</span><span id="sim-light-val">${Math.round(state.simulation.luzSolar)}%</span></span>
+              <input id="sim-light-slider" type="range" min="0" max="100" step="1" value="${state.simulation.luzSolar}"
+                oninput="setSimulationParam('luzSolar', this.value)" class="w-full accent-yellow-500 cursor-pointer">
+            </label>
+          </div>
+        </div>
+      `;
+    }
+
+    function updateSimulationPanelDOM() {
+      const container = document.getElementById('simulator-panel-container');
+      if (!container) return;
+      container.innerHTML = renderSimulationPanel();
+      lucide.createIcons();
+    }
+
     function updateSimulatorDOM() {
-      const badge = document.getElementById('sim-status-badge');
       const tempVal = document.getElementById('sim-temp-val');
       const humVal = document.getElementById('sim-hum-val');
+      const lightVal = document.getElementById('sim-light-val');
       const tempSlider = document.getElementById('sim-temp-slider');
       const humSlider = document.getElementById('sim-hum-slider');
+      const lightSlider = document.getElementById('sim-light-slider');
 
-      if (badge) {
-        badge.className = `inline-flex items-center whitespace-nowrap text-[9px] leading-none font-bold px-2.5 py-1 rounded-full border transition-colors ${
-          state.simulation.active
-            ? 'bg-amber-500/15 border-amber-500/40 text-amber-600 dark:text-amber-300'
-            : 'bg-black/5 dark:bg-white/5 border-black/10 dark:border-white/10 text-[#718096]'
-        }`;
-        badge.innerText = state.simulation.active ? 'Simulación Activa' : 'Sensores Reales';
-      }
       if (tempVal) tempVal.innerText = `${state.simulation.temperatura.toFixed(1)}°C`;
       if (humVal) humVal.innerText = `${Math.round(state.simulation.humedadSuelo)}%`;
+      if (lightVal) lightVal.innerText = `${Math.round(state.simulation.luzSolar)}%`;
       if (tempSlider) tempSlider.value = state.simulation.temperatura;
       if (humSlider) humSlider.value = state.simulation.humedadSuelo;
+      if (lightSlider) lightSlider.value = state.simulation.luzSolar;
     }
 
     function applyCustomDose() {
@@ -2326,9 +2619,8 @@
     }
 
     function initDashboardData() {
+      cleanupTelemetryRealtimeChannel();
       fetchUserPlants();
-      fetchTelemetry(false);
-      fetchHistory('24h');
       initFirebaseActuatorsSync();
       fetchActuatorsFromFirebase();
       state.searchResults = [];
@@ -2336,7 +2628,9 @@
       state.isSearching = false;
       renderSearchResultsDOM();
       if (state.pollInterval) clearInterval(state.pollInterval);
-      state.pollInterval = setInterval(() => fetchTelemetry(false), 5000);
+      state.pollInterval = setInterval(() => {
+        if (!realtimeConnected) fetchTelemetry(false);
+      }, 45000);
       setTimeout(() => initThreeJs(), 150);
     }
 
@@ -2614,7 +2908,11 @@
       const currentH = eff?.sensores?.humedadSuelo || 52;
       updateSoilColor(currentH);
       const twinHumEl = document.getElementById('dom-twin-hum');
-      if (twinHumEl) twinHumEl.innerText = `${Math.round(currentH)}%`;
+      if (twinHumEl) {
+        twinHumEl.innerText = Number.isFinite(eff?.sensores?.humedadSuelo)
+          ? `${Math.round(eff.sensores.humedadSuelo)}%`
+          : '—';
+      }
 
       lucide.createIcons();
     }
@@ -2626,7 +2924,7 @@
       const selectedPlant = getSelectedPlant();
       const maxTemp = Number(selectedPlant?.temp_max ?? 35.0);
       const minHum = Number(selectedPlant?.humedad_min ?? selectedPlant?.humedad_optima ?? 30.0);
-      const modId = getPlantModuleId(selectedPlant) || state.telemetry?.moduleId || state.simulationModuleId;
+      const modId = getPlantModuleId(selectedPlant);
       const moduleLogs = (modId && Array.isArray(state.telemetryHistoryByModule[String(modId)]))
         ? state.telemetryHistoryByModule[String(modId)]
         : [];
@@ -2653,33 +2951,27 @@
           };
         })
         : [];
-      const effSensors = getEffectiveTelemetry()?.sensores || {
-        temperatura: 26.4,
-        humedadAmbiente: null,
-        humedadSuelo: 52,
-        luzSolar: 78
-      };
-
-      const livePoint = {
+      const effSensors = getEffectiveTelemetry()?.sensores;
+      const livePoint = Number.isFinite(effSensors?.temperatura) ? {
         label: 'Ahora',
-        temperatura: Number(Number(effSensors.temperatura ?? 26.4).toFixed(1)),
+        temperatura: Number(effSensors.temperatura.toFixed(1)),
         humedadAmbiente: typeof effSensors.humedadAmbiente === 'number'
           ? Number(effSensors.humedadAmbiente.toFixed(1))
           : null,
-        humedadSuelo: Number(Number(effSensors.humedadSuelo ?? 52).toFixed(1)),
-        luzSolar: Number(Number(effSensors.luzSolar ?? 78).toFixed(1))
-      };
+        humedadSuelo: Number(effSensors.humedadSuelo.toFixed(1)),
+        luzSolar: Number(effSensors.luzSolar.toFixed(1))
+      } : null;
 
       let combined = [];
       if (state.historyRange === '7d') {
         const prefix = basePoints.length > 1 ? basePoints.slice(0, -1) : basePoints;
-        combined = [...prefix, ...moduleLogs.slice(-5), livePoint];
+        combined = [...prefix, ...moduleLogs.slice(-5), ...(livePoint ? [livePoint] : [])];
       } else {
         const keepBaseCount = Math.max(0, 16 - moduleLogs.length);
         const prefix = keepBaseCount > 0 && basePoints.length > 1
           ? basePoints.slice(Math.max(0, basePoints.length - 1 - keepBaseCount), -1)
           : [];
-        combined = [...prefix, ...moduleLogs, livePoint];
+        combined = [...prefix, ...moduleLogs, ...(livePoint ? [livePoint] : [])];
       }
 
       return {
@@ -3138,7 +3430,7 @@
       const currentActuators = state.telemetry?.actuadores || {};
       const isConnected = Boolean(state.telemetry);
       const activeActuators = Number(Boolean(currentActuators.bombaAgua)) + Number(Boolean(currentActuators.nebulizador));
-      const apiLabel = isConnected ? 'API REST: Conectado' : 'API REST: Sincronizando';
+      const apiLabel = realtimeConnected ? 'Supabase Realtime: Conectado' : 'REST de respaldo';
       const apiDotClass = 'bg-[#2ECC71] animate-pulse';
 
       return `
@@ -3525,7 +3817,7 @@
               }">
                 <div class="flex items-center gap-2">
                   <span id="twin-status-dot" class="w-2.5 h-2.5 rounded-full bg-[#2ECC71] animate-ping"></span>
-                  <span id="twin-status-footer" class="font-medium text-xs">Suelo: <strong id="dom-twin-hum" class="text-[#2ECC71] font-bold">52%</strong></span>
+                  <span id="twin-status-footer" class="font-medium text-xs">Suelo: <strong id="dom-twin-hum" class="text-[#2ECC71] font-bold">—</strong></span>
                 </div>
                 <button id="twin-quick-action-btn" onclick="triggerTwinWater()"
                   class="px-2.5 py-1 bg-[#2ECC71]/15 hover:bg-[#2ECC71]/25 text-[#2ECC71] font-bold rounded-lg text-[10px] flex items-center gap-1 transition-all cursor-pointer">
@@ -3534,84 +3826,8 @@
                 </button>
               </div>
 
-              <!-- PANEL SIMULADOR MANUAL IOT (TIPO ANDROID) -->
-              <div class="mt-3.5 p-3.5 rounded-2xl border ${
-                isOled ? 'bg-[#181818] border-[#2A2A2A]' : 'bg-[#FAFAF8] border-[#E8ECE7]'
-              }">
-                <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
-                  <div class="flex min-w-0 flex-wrap items-center gap-1.5">
-                    <i data-lucide="sliders" class="w-3.5 h-3.5 text-[#2ECC71]"></i>
-                    <span class="text-xs font-bold uppercase tracking-wide">Simulador Manual IoT</span>
-                    <span class="inline-flex items-center rounded-full border px-2 py-1 text-[8px] leading-none font-bold uppercase tracking-wider ${
-                      isOled
-                        ? 'border-[#3A3A3A] bg-[#222] text-[#A0A0A0]'
-                        : 'border-[#D8DCCB] bg-white text-[#718096]'
-                    }">Tipo Android</span>
-                  </div>
-                  <div class="flex shrink-0 items-center gap-2">
-                    <span id="sim-status-badge" class="inline-flex items-center whitespace-nowrap text-[9px] leading-none font-bold px-2.5 py-1 rounded-full border ${
-                      state.simulation.active
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-600 dark:text-amber-300'
-                        : 'bg-black/5 dark:bg-white/5 border-black/10 dark:border-white/10 text-[#718096]'
-                    }">
-                      ${state.simulation.active ? 'Simulación Activa' : 'Sensores Reales'}
-                    </span>
-                    <button type="button" onclick="resetSimulationToReal()" title="Restablecer a sensores físicos reales"
-                      class="text-[10px] text-[#718096] hover:text-[#2ECC71] underline cursor-pointer font-semibold">
-                      Restablecer
-                    </button>
-                  </div>
-                </div>
-
-                <p class="text-[11px] text-[#718096] mb-2 leading-tight">
-                  Prueba condiciones fisiológicas extremas en tiempo real sobre la planta seleccionada:
-                </p>
-
-                <!-- Botones de Escenarios Rápidos -->
-                <div class="grid grid-cols-5 gap-1 mb-2.5 text-[9.5px]">
-                  <button type="button" onclick="triggerSimulationPreset('sequia')"
-                    class="py-1 px-1 rounded-lg bg-orange-500/15 hover:bg-orange-500/25 text-[#DD6B20] font-bold transition-all border border-orange-500/30 cursor-pointer text-center truncate" title="Simular déficit hídrico extremo">
-                    🌵 Sequía
-                  </button>
-                  <button type="button" onclick="triggerSimulationPreset('sobrecalentamiento')"
-                    class="py-1 px-1 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-[#E53E3E] font-bold transition-all border border-red-500/30 cursor-pointer text-center truncate" title="Simular ola de calor térmico">
-                    🔥 Calor
-                  </button>
-                  <button type="button" onclick="triggerSimulationPreset('helada')"
-                    class="py-1 px-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-[#0284C7] font-bold transition-all border border-cyan-500/30 cursor-pointer text-center truncate" title="Simular helada o frío extremo bajo cero">
-                    ❄️ Helada
-                  </button>
-                  <button type="button" onclick="triggerSimulationPreset('exceso')"
-                    class="py-1 px-1 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-[#2B6CB0] font-bold transition-all border border-blue-500/30 cursor-pointer text-center truncate" title="Simular anegamiento o exceso de agua">
-                    🌊 Exceso
-                  </button>
-                  <button type="button" onclick="triggerSimulationPreset('optimo')"
-                    class="py-1 px-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-[#2ECC71] font-bold transition-all border border-emerald-500/30 cursor-pointer text-center truncate" title="Simular parámetros ideales de confort">
-                    🌿 Óptimo
-                  </button>
-                </div>
-
-                <!-- Sliders Manuales Continuos -->
-                <div class="space-y-2 pt-1 border-t border-inherit">
-                  <div>
-                    <div class="flex justify-between text-[11px] font-semibold mb-0.5">
-                      <span class="text-[#718096]">Temperatura Manual:</span>
-                      <span id="sim-temp-val" class="font-bold text-[#DD6B20]">${state.simulation.temperatura.toFixed(1)}°C</span>
-                    </div>
-                    <input id="sim-temp-slider" type="range" min="-5" max="45" step="0.5" value="${state.simulation.temperatura}"
-                      oninput="setSimulationParam('temperatura', this.value)"
-                      class="w-full accent-[#DD6B20] cursor-pointer">
-                  </div>
-                  <div>
-                    <div class="flex justify-between text-[11px] font-semibold mb-0.5">
-                      <span class="text-[#718096]">Humedad Suelo Manual:</span>
-                      <span id="sim-hum-val" class="font-bold text-[#2B6CB0]">${Math.round(state.simulation.humedadSuelo)}%</span>
-                    </div>
-                    <input id="sim-hum-slider" type="range" min="5" max="95" step="1" value="${state.simulation.humedadSuelo}"
-                      oninput="setSimulationParam('humedadSuelo', this.value)"
-                      class="w-full accent-[#2B6CB0] cursor-pointer">
-                  </div>
-                </div>
+              <div id="simulator-panel-container" class="mt-3.5">
+                ${renderSimulationPanel()}
               </div>
             </div>
 
@@ -3636,7 +3852,7 @@
                     </div>
                     <p class="text-[11px] font-bold uppercase tracking-wider text-[#9C4221]">Temperatura</p>
                     <div class="flex items-baseline gap-1 mt-0.5">
-                      <span id="dom-sensor-temp" class="text-2xl sm:text-3xl font-extrabold text-[#7B341E]">26.4</span>
+                      <span id="dom-sensor-temp" class="text-2xl sm:text-3xl font-extrabold text-[#7B341E]">—</span>
                       <span class="text-sm font-bold text-[#9C4221]">°C</span>
                     </div>
                   </div>
@@ -3682,7 +3898,7 @@
                     </div>
                     <p class="text-[11px] font-bold uppercase tracking-wider text-[#2C5282]">Humedad Suelo</p>
                     <div class="flex items-baseline gap-1 mt-0.5">
-                      <span id="dom-sensor-hum" class="text-2xl sm:text-3xl font-extrabold text-[#1A365D]">52</span>
+                      <span id="dom-sensor-hum" class="text-2xl sm:text-3xl font-extrabold text-[#1A365D]">—</span>
                       <span class="text-sm font-bold text-[#2C5282]">%</span>
                     </div>
                   </div>
@@ -3704,7 +3920,7 @@
                     </div>
                     <p class="text-[11px] font-bold uppercase tracking-wider text-[#975A16]">Radiación Solar</p>
                     <div class="flex items-baseline gap-1 mt-0.5">
-                      <span id="dom-sensor-light" class="text-2xl sm:text-3xl font-extrabold text-[#744210]">78</span>
+                      <span id="dom-sensor-light" class="text-2xl sm:text-3xl font-extrabold text-[#744210]">—</span>
                       <span class="text-sm font-bold text-[#975A16]">%</span>
                     </div>
                   </div>
@@ -3800,7 +4016,7 @@
     // ==========================================
     function updateTelemetryCardsDOM() {
       const eff = getEffectiveTelemetry();
-      const s = eff.sensores;
+      const s = eff?.sensores;
       
       const tempEl = document.getElementById('dom-sensor-temp');
       const ambientHumidityEl = document.getElementById('dom-sensor-humidity-ambient');
@@ -3808,15 +4024,15 @@
       const lightEl = document.getElementById('dom-sensor-light');
       const twinHumEl = document.getElementById('dom-twin-hum');
       
-      if (tempEl) tempEl.innerText = s.temperatura.toFixed(1);
+      if (tempEl) tempEl.innerText = Number.isFinite(s?.temperatura) ? s.temperatura.toFixed(1) : '—';
       if (ambientHumidityEl) {
-        ambientHumidityEl.innerText = typeof s.humedadAmbiente === 'number' && Number.isFinite(s.humedadAmbiente)
+        ambientHumidityEl.innerText = typeof s?.humedadAmbiente === 'number' && Number.isFinite(s.humedadAmbiente)
           ? Math.round(s.humedadAmbiente)
           : '—';
       }
-      if (humEl) humEl.innerText = Math.round(s.humedadSuelo);
-      if (lightEl) lightEl.innerText = Math.round(s.luzSolar);
-      if (twinHumEl) twinHumEl.innerText = `${Math.round(s.humedadSuelo)}%`;
+      if (humEl) humEl.innerText = Number.isFinite(s?.humedadSuelo) ? Math.round(s.humedadSuelo) : '—';
+      if (lightEl) lightEl.innerText = Number.isFinite(s?.luzSolar) ? Math.round(s.luzSolar) : '—';
+      if (twinHumEl) twinHumEl.innerText = Number.isFinite(s?.humedadSuelo) ? `${Math.round(s.humedadSuelo)}%` : '—';
 
       // Badges
       const badgeTemp = document.getElementById('badge-temp');
@@ -3824,7 +4040,10 @@
         const plant = getSelectedPlant();
         const maxT = plant?.temp_max || 35.0;
         const minT = plant?.temp_min || 12.0;
-        if (s.temperatura > maxT) {
+        if (!Number.isFinite(s?.temperatura)) {
+          badgeTemp.innerText = 'Esperando datos';
+          badgeTemp.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-gray-200 text-gray-600';
+        } else if (s.temperatura > maxT) {
           badgeTemp.innerText = `🔥 Calor (>${maxT}°C)`;
           badgeTemp.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#E53E3E] text-white animate-bounce';
         } else if (s.temperatura < minT) {
@@ -3838,7 +4057,10 @@
 
       const badgeHum = document.getElementById('badge-hum');
       if (badgeHum) {
-        if (s.humedadSuelo < 30.0) {
+        if (!Number.isFinite(s?.humedadSuelo)) {
+          badgeHum.innerText = 'Esperando datos';
+          badgeHum.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-gray-200 text-gray-600';
+        } else if (s.humedadSuelo < 30.0) {
           badgeHum.innerText = '💧 Sequía (<30%)';
           badgeHum.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#E53E3E] text-white animate-pulse';
         } else {
@@ -3868,11 +4090,13 @@
       }
       const nodeStatusEl = document.getElementById('header-node-text');
       if (nodeStatusEl) {
-        nodeStatusEl.innerText = 'Conectado';
+        nodeStatusEl.innerText = realtimeConnected ? 'Realtime' : state.telemetry ? 'REST' : 'Esperando';
       }
       const navApiLabel = document.getElementById('nav-api-label');
       if (navApiLabel) {
-        navApiLabel.innerText = 'API REST: Conectado';
+        navApiLabel.innerText = realtimeConnected
+          ? 'Supabase Realtime: Conectado'
+          : state.telemetry ? 'API REST: Respaldo' : 'Esperando telemetría';
       }
 
       container.innerHTML = `
