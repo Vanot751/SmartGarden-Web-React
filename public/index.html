@@ -1134,7 +1134,7 @@
             }
           }
 
-          if (selectedModId && state.telemetryByModule[String(selectedModId)]) {
+          if (selectedModId && seenModules.has(String(selectedModId)) && state.telemetryByModule[String(selectedModId)]) {
             data = state.telemetryByModule[String(selectedModId)];
           } else {
             const latest = orderedResults[0] || {};
@@ -1328,9 +1328,7 @@
       const selectedPlant = getSelectedPlant();
       const plantKey = String(selectedPlant?.id || 'default');
       const moduleId = getPlantModuleId(selectedPlant);
-      const telemetry = moduleId
-        ? state.telemetryByModule[String(moduleId)] || state.telemetry
-        : state.telemetry;
+      const telemetry = state.telemetry || (moduleId ? state.telemetryByModule[String(moduleId)] : null);
       const telemetryActuators = telemetry?.actuadores || {};
       const saved = state.actuatorsByPlantId[plantKey] || {
         bombaAgua: false,
@@ -1370,15 +1368,13 @@
 
       const selectedPlant = getSelectedPlant();
       const selectedModId = getPlantModuleId(selectedPlant);
-      if (selectedModId && state.telemetryByModule[String(selectedModId)]) {
-        return {
-          ...state.telemetryByModule[String(selectedModId)],
-          actuadores: defaultActuators
-        };
-      }
+      const selectedModuleTelemetry = selectedModId
+        ? state.telemetryByModule[String(selectedModId)]
+        : null;
+      const activeTelemetry = state.telemetry || selectedModuleTelemetry;
 
-      return state.telemetry ? {
-        ...state.telemetry,
+      return activeTelemetry ? {
+        ...activeTelemetry,
         actuadores: defaultActuators
       } : {
         sensores: {
