@@ -425,6 +425,7 @@
       commandOutboxByOwner: {},
       actuatorCommandStatusByModule: {},
       pendingActuatorConfirmations: {},
+      actuatorConfirmationTimersByCommandId: {},
       actuatorToggleLocksByModule: {},
       actuatorsByPlantId: (() => {
         try {
@@ -996,6 +997,10 @@
       state.telemetryByModule = {};
       state.telemetryHistoryByModule = {};
       state.historyData = null;
+      Object.values(state.actuatorConfirmationTimersByCommandId).forEach(clearTimeout);
+      state.actuatorConfirmationTimersByCommandId = {};
+      state.pendingActuatorConfirmations = {};
+      state.actuatorCommandStatusByModule = {};
       state.simulationsByPlant = {};
       state.simulationModuleIdsByPlant = {};
       state.isSyncingSimulation = false;
@@ -1163,10 +1168,93 @@
       return Array.isArray(commands) ? commands : [];
     }
 
+    function setQueuedCommandOptimistic(commandId, enabled) {
+      const queue = getCurrentOwnerOutbox();
+      const command = queue.find((item) => item.id === commandId);
+      if (!command || command.optimistic === enabled) return;
+      command.optimistic = enabled;
+      persistOfflineCommandOutbox();
+    }
+
+    function clearActuatorCommandConfirmation(moduleKey, commandId, status, detail) {
+      const timer = state.actuatorConfirmationTimersByCommandId[commandId];
+      if (timer !== undefined) clearTimeout(timer);
+      delete state.actuatorConfirmationTimersByCommandId[commandId];
+      setQueuedCommandOptimistic(commandId, false);
+
+      const pending = state.pendingActuatorConfirmations[moduleKey];
+      if (pending?.commandId === commandId) {
+        delete state.pendingActuatorConfirmations[moduleKey];
+      }
+
+      const currentStatus = state.actuatorCommandStatusByModule[moduleKey];
+      if (status && currentStatus?.commandId === commandId) {
+        setActuatorCommandStatus(
+          moduleKey,
+          status,
+          detail,
+          commandId
+        );
+      } else {
+        updateActuatorsDOM();
+      }
+    }
+
+    function expireActuatorCommandConfirmation(moduleKey, commandId) {
+      clearActuatorCommandConfirmation(
+        moduleKey,
+        commandId,
+        'Error',
+        'Sin confirmación de Supabase Realtime en 10 segundos; se revirtió a la última telemetría confirmada.'
+      );
+    }
+
+    function startActuatorConfirmationWindow(command, requestStarted = false, preserveDeadline = false) {
+      if (command.command !== 'bomba_agua' && command.command !== 'nebulizador') return;
+
+      const moduleKey = String(command.moduleId);
+      const previousTimer = state.actuatorConfirmationTimersByCommandId[command.id];
+      if (previousTimer !== undefined) clearTimeout(previousTimer);
+
+      const deadline = preserveDeadline && Number.isFinite(command.optimisticUntil)
+        ? command.optimisticUntil
+        : Number.isFinite(command.optimisticUntil) && command.optimisticUntil > Date.now()
+          ? command.optimisticUntil
+          : Date.now() + 10000;
+      command.optimistic = deadline > Date.now();
+      command.optimisticUntil = deadline;
+      state.pendingActuatorConfirmations[moduleKey] = {
+        commandId: command.id,
+        command: command.command,
+        value: command.value,
+        baselineTimestamp: getTelemetryTimestamp(state.telemetryByModule[moduleKey]),
+        optimisticUntil: deadline,
+        optimisticActive: command.optimistic,
+        requestStarted,
+        confirmed: false,
+        responseReceived: false
+      };
+
+      const timeout = setTimeout(
+        () => expireActuatorCommandConfirmation(moduleKey, command.id),
+        Math.max(0, deadline - Date.now())
+      );
+      state.actuatorConfirmationTimersByCommandId[command.id] = timeout;
+      setQueuedCommandOptimistic(command.id, command.optimistic);
+    }
+
     function restoreOfflineCommandStatuses() {
       const restoredModules = new Set();
       getCurrentOwnerOutbox().forEach((command) => {
         const moduleKey = String(command.moduleId);
+        if (
+          command.optimistic !== false &&
+          Number.isFinite(command.optimisticUntil) &&
+          command.optimisticUntil > Date.now() &&
+          (command.command === 'bomba_agua' || command.command === 'nebulizador')
+        ) {
+          startActuatorConfirmationWindow(command, false, true);
+        }
         if (restoredModules.has(moduleKey)) return;
         restoredModules.add(moduleKey);
         const currentStatus = state.actuatorCommandStatusByModule[moduleKey];
@@ -1725,6 +1813,33 @@
       };
     }
 
+    function getOptimisticActuatorValue(moduleId, commandName) {
+      if (moduleId === null || moduleId === undefined) return undefined;
+      const moduleKey = String(moduleId);
+      const now = Date.now();
+      const pending = state.pendingActuatorConfirmations[moduleKey];
+      let optimisticValue;
+      if (
+        pending?.command === commandName &&
+        pending.optimisticActive &&
+        pending.optimisticUntil > now
+      ) optimisticValue = pending.value;
+
+      let queuedValue;
+      getCurrentOwnerOutbox().forEach((command) => {
+        if (
+          String(command.moduleId) === moduleKey &&
+          command.command === commandName &&
+          command.optimistic !== false &&
+          Number.isFinite(command.optimisticUntil) &&
+          command.optimisticUntil > now
+        ) {
+          queuedValue = command.value;
+        }
+      });
+      return queuedValue !== undefined ? queuedValue : optimisticValue;
+    }
+
     function getActivePlantActuators() {
       const selectedPlant = getSelectedPlant();
       const plantKey = String(selectedPlant?.id || 'default');
@@ -1738,15 +1853,21 @@
         nebulizador: false,
         dosisRiegoMl: selectedPlant?.dosis_riego_ml || 100
       };
+      const bombaAgua = typeof telemetryActuators.bombaAgua === 'boolean'
+        ? telemetryActuators.bombaAgua
+        : Boolean(saved.bombaAgua);
+      const nebulizador = typeof telemetryActuators.nebulizador === 'boolean'
+        ? telemetryActuators.nebulizador
+        : Boolean(saved.nebulizador);
       return {
         ...saved,
         paradaEmergencia: Boolean(state.isGlobalEmergencyStop),
-        bombaAgua: typeof telemetryActuators.bombaAgua === 'boolean'
-          ? telemetryActuators.bombaAgua
-          : Boolean(saved.bombaAgua),
-        nebulizador: typeof telemetryActuators.nebulizador === 'boolean'
-          ? telemetryActuators.nebulizador
-          : Boolean(saved.nebulizador)
+        bombaAgua: state.isGlobalEmergencyStop
+          ? bombaAgua
+          : getOptimisticActuatorValue(moduleId, 'bomba_agua') ?? bombaAgua,
+        nebulizador: state.isGlobalEmergencyStop
+          ? nebulizador
+          : getOptimisticActuatorValue(moduleId, 'nebulizador') ?? nebulizador
       };
     }
 
@@ -2578,7 +2699,7 @@
 
     function confirmActuatorCommandFromTelemetry(moduleKey, item) {
       const pending = state.pendingActuatorConfirmations[moduleKey];
-      if (!pending) return;
+      if (!pending || !pending.requestStarted || pending.confirmed || pending.optimisticUntil <= Date.now()) return;
       const reportedValue = getTelemetryActuatorValue(item, pending.command);
       if (typeof reportedValue !== 'boolean' || reportedValue !== pending.value) return;
 
@@ -2591,6 +2712,11 @@
       ) return;
 
       pending.confirmed = true;
+      pending.optimisticActive = false;
+      const timer = state.actuatorConfirmationTimersByCommandId[pending.commandId];
+      if (timer !== undefined) clearTimeout(timer);
+      delete state.actuatorConfirmationTimersByCommandId[pending.commandId];
+      setQueuedCommandOptimistic(pending.commandId, false);
       const currentStatus = state.actuatorCommandStatusByModule[moduleKey];
       if (currentStatus?.commandId === pending.commandId) {
         setActuatorCommandStatus(
@@ -2606,6 +2732,8 @@
     function enqueueActuatorCommands(moduleIds, command, value) {
       const owner = getCurrentOwnerKey();
       const queue = getCurrentOwnerOutbox();
+      const needsOptimisticState = command === 'bomba_agua' || command === 'nebulizador';
+      const optimisticUntil = Date.now() + 10000;
       const newCommands = moduleIds.map((moduleId) => ({
         id: window.crypto?.randomUUID
           ? window.crypto.randomUUID()
@@ -2613,7 +2741,8 @@
         moduleId,
         command,
         value,
-        createdAt: new Date().toISOString()
+        createdAt: new Date().toISOString(),
+        ...(needsOptimisticState ? { optimistic: true, optimisticUntil } : {})
       }));
       state.commandOutboxByOwner[owner] = [...queue, ...newCommands];
       if (!persistOfflineCommandOutbox()) {
@@ -2627,12 +2756,15 @@
         return false;
       }
 
-      newCommands.forEach((queuedCommand) => setActuatorCommandStatus(
-        queuedCommand.moduleId,
-        navigator.onLine ? 'Enviando...' : 'En cola offline',
-        navigator.onLine ? 'Comando guardado en la cola antes del envío.' : 'Se enviará al recuperar la conexión.',
-        queuedCommand.id
-      ));
+      newCommands.forEach((queuedCommand) => {
+        startActuatorConfirmationWindow(queuedCommand);
+        setActuatorCommandStatus(
+          queuedCommand.moduleId,
+          navigator.onLine ? 'Enviando...' : 'En cola offline',
+          navigator.onLine ? 'Comando guardado en la cola antes del envío.' : 'Se enviará al recuperar la conexión.',
+          queuedCommand.id
+        );
+      });
       return true;
     }
 
@@ -2647,15 +2779,10 @@
           const command = getCurrentOwnerOutbox()[0];
           const moduleKey = String(command.moduleId);
           if (command.command === 'bomba_agua' || command.command === 'nebulizador') {
-            const currentTelemetry = state.telemetryByModule[moduleKey];
-            state.pendingActuatorConfirmations[moduleKey] = {
-              commandId: command.id,
-              command: command.command,
-              value: command.value,
-              baselineTimestamp: getTelemetryTimestamp(currentTelemetry),
-              confirmed: false,
-              responseReceived: false
-            };
+            command.optimistic = true;
+            command.optimisticUntil = Date.now() + 10000;
+            startActuatorConfirmationWindow(command, true, true);
+            persistOfflineCommandOutbox();
           }
           setActuatorCommandStatus(moduleKey, 'Enviando...', 'Enviando el siguiente comando pendiente.', command.id);
 
@@ -2701,34 +2828,65 @@
             if (pending?.commandId === command.id) {
               pending.responseReceived = true;
             }
-            if (previousStatus?.commandId === command.id && pending?.confirmed) {
+            if (pending?.commandId === command.id && pending.confirmed) {
               setActuatorCommandStatus(
                 moduleKey,
                 'Confirmado',
                 'El estado del actuador coincide con Supabase Realtime.',
                 command.id
               );
+              const confirmationTimer = state.actuatorConfirmationTimersByCommandId[command.id];
+              if (confirmationTimer !== undefined) clearTimeout(confirmationTimer);
+              delete state.actuatorConfirmationTimersByCommandId[command.id];
               delete state.pendingActuatorConfirmations[moduleKey];
-            } else {
+            } else if (pending?.commandId === command.id && pending.optimisticUntil > Date.now()) {
               setActuatorCommandStatus(
                 moduleKey,
                 'Enviado al nodo',
                 'Django aceptó el comando; esperando confirmación de telemetría.',
                 command.id
               );
+            } else if (previousStatus?.commandId === command.id && previousStatus.status !== 'Error') {
+              setActuatorCommandStatus(
+                moduleKey,
+                'Error',
+                'Sin confirmación de Supabase Realtime en 10 segundos; se revirtió a la última telemetría confirmada.',
+                command.id
+              );
+            } else {
+              updateActuatorsDOM();
             }
             sentAny = true;
           } catch (err) {
             const networkFailure = !err.response || !navigator.onLine;
             const detail = err.response?.data?.detail || err.response?.data?.error || err.message;
-            setActuatorCommandStatus(
-              moduleKey,
-              networkFailure ? 'En cola offline' : 'Error',
-              networkFailure
-                ? 'No hubo respuesta de red; el comando permanece en la cola.'
-                : `Django rechazó el comando (${err.response.status}). ${detail || ''}`,
-              command.id
-            );
+            if (networkFailure) {
+              const pending = state.pendingActuatorConfirmations[moduleKey];
+              if (pending?.commandId === command.id && pending.confirmed) {
+                setActuatorCommandStatus(
+                  moduleKey,
+                  'Confirmado',
+                  'Supabase Realtime confirmó el estado; el comando sigue en cola hasta recibir 2xx.',
+                  command.id
+                );
+              } else if (pending?.commandId !== command.id || pending.optimisticUntil <= Date.now()) {
+                expireActuatorCommandConfirmation(moduleKey, command.id);
+              } else {
+                setActuatorCommandStatus(
+                  moduleKey,
+                  'En cola offline',
+                  'No hubo respuesta de red; el comando permanece en la cola.',
+                  command.id
+                );
+              }
+            } else {
+              clearActuatorCommandConfirmation(
+                moduleKey,
+                command.id,
+                'Error',
+                `Django rechazó el comando (${err.response.status}). ${detail || ''}`
+              );
+            }
             console.error('No se pudo sincronizar el comando de actuador; permanece en el outbox.', err);
             break;
           }
