@@ -425,6 +425,7 @@
       commandOutboxByOwner: {},
       actuatorCommandStatusByModule: {},
       pendingActuatorConfirmations: {},
+      actuatorToggleLocksByModule: {},
       actuatorsByPlantId: (() => {
         try {
           return JSON.parse(localStorage.getItem('smartgarden_plant_actuators') || '{}');
@@ -4431,6 +4432,50 @@
       renderFleetGridDOM();
     }
 
+    function getSelectedActuatorLockKey() {
+      const selectedPlant = getSelectedPlant();
+      const moduleId = getPlantModuleId(selectedPlant);
+      return moduleId === null || moduleId === undefined
+        ? `plant:${selectedPlant?.id || 'default'}`
+        : String(moduleId);
+    }
+
+    function isActuatorToggleLocked(actuatorKey) {
+      const moduleLocks = state.actuatorToggleLocksByModule[getSelectedActuatorLockKey()];
+      const lockedUntil = moduleLocks?.[actuatorKey] || 0;
+      if (lockedUntil <= Date.now()) {
+        if (moduleLocks) delete moduleLocks[actuatorKey];
+        return false;
+      }
+      return true;
+    }
+
+    function toggleActuatorFromConfirmedState(actuatorKey) {
+      if (actuatorKey !== 'bombaAgua' && actuatorKey !== 'nebulizador') return;
+      if (isActuatorToggleLocked(actuatorKey) || state.isGlobalEmergencyStop) return;
+
+      const confirmedActuators = getActivePlantActuators();
+      const nextValue = !Boolean(confirmedActuators[actuatorKey]);
+      const lockKey = getSelectedActuatorLockKey();
+      const lockedUntil = Date.now() + 1500;
+      const moduleLocks = state.actuatorToggleLocksByModule[lockKey] || {};
+      moduleLocks[actuatorKey] = lockedUntil;
+      state.actuatorToggleLocksByModule[lockKey] = moduleLocks;
+      updateActuatorsDOM();
+
+      setTimeout(() => {
+        const currentLocks = state.actuatorToggleLocksByModule[lockKey];
+        if (currentLocks?.[actuatorKey] === lockedUntil) {
+          delete currentLocks[actuatorKey];
+          updateActuatorsDOM();
+        }
+      }, 1500);
+
+      sendActuatorCommand({ [actuatorKey]: nextValue }).catch((err) => {
+        console.error(`No se pudo enviar el comando para ${actuatorKey}.`, err);
+      });
+    }
+
     function updateActuatorsDOM() {
       const container = document.getElementById('actuators-container');
       if (!container) return;
@@ -4439,6 +4484,8 @@
       const isOled = state.theme === 'oled';
       const isEStop = a.paradaEmergencia;
       const selectedModuleId = getPlantModuleId(getSelectedPlant());
+      const bombaLocked = isActuatorToggleLocked('bombaAgua');
+      const nebulizadorLocked = isActuatorToggleLocked('nebulizador');
       const commandStatus = selectedModuleId === null || selectedModuleId === undefined
         ? null
         : state.actuatorCommandStatusByModule[String(selectedModuleId)];
@@ -4524,8 +4571,8 @@
                 ${a.bombaAgua ? 'ON' : 'OFF'}
               </span>
             </div>
-            <button onclick="sendActuatorCommand({ bombaAgua: ${!a.bombaAgua} })" ${isEStop ? 'disabled' : ''}
-              class="w-full py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-40 transition-all ${
+            <button onclick="toggleActuatorFromConfirmedState('bombaAgua')" ${isEStop || bombaLocked ? 'disabled' : ''}
+              class="w-full py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-all ${
                 a.bombaAgua ? 'bg-[#FED7D7] text-[#C53030]' : 'bg-[#2ECC71] text-white'
               }">
               ${a.bombaAgua ? 'Detener Bomba' : 'Activar Bomba'}
@@ -4542,8 +4589,8 @@
                 ${a.nebulizador ? 'ON' : 'OFF'}
               </span>
             </div>
-            <button onclick="sendActuatorCommand({ nebulizador: ${!a.nebulizador} })" ${isEStop ? 'disabled' : ''}
-              class="w-full py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-40 transition-all ${
+            <button onclick="toggleActuatorFromConfirmedState('nebulizador')" ${isEStop || nebulizadorLocked ? 'disabled' : ''}
+              class="w-full py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-all ${
                 a.nebulizador ? 'bg-[#FED7D7] text-[#C53030]' : 'bg-[#3182CE] text-white'
               }">
               ${a.nebulizador ? 'Apagar Niebla' : 'Iniciar Niebla'}
