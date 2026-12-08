@@ -4654,6 +4654,11 @@
         ? null
         : state.actuatorCommandStatusByModule[String(selectedModuleId)];
       const pendingCommandCount = getCurrentOwnerOutbox().length;
+      const emergencyStopProcessing = getCurrentOwnerOutbox().some((command) =>
+        command.command === 'emergency_stop' &&
+        state.actuatorCommandStatusByModule[String(command.moduleId)]?.commandId === command.id &&
+        state.actuatorCommandStatusByModule[String(command.moduleId)]?.status === 'Enviando...'
+      );
 
       // Actualizar contadores del resumen superior en vivo
       const actCountEl = document.getElementById('header-actuators-count');
@@ -4812,10 +4817,13 @@
             </span>
           </div>
           <button onclick="sendActuatorCommand({ paradaEmergencia: ${!isEStop} })"
+            aria-busy="${emergencyStopProcessing}"
             class="px-4 py-1.5 rounded-xl text-xs font-bold text-white transition-all cursor-pointer ${
               isEStop ? 'bg-[#2ECC71] hover:bg-[#27AE60]' : 'bg-[#E53E3E] hover:bg-[#C53030]'
             }">
-            ${isEStop ? 'Restablecer (Reset)' : 'ACCIONAR E-STOP'}
+            ${emergencyStopProcessing
+              ? `<span class="inline-flex items-center justify-center gap-2">${actuatorLoadingIndicator}<span>Procesando...</span></span>`
+              : isEStop ? 'Restablecer (Reset)' : 'ACCIONAR E-STOP'}
           </button>
         </div>
       `;
