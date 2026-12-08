@@ -421,6 +421,10 @@
       searchRequestId: 0,
       searchQuery: '',
       isGlobalEmergencyStop: localStorage.getItem('smartgarden_global_estop') === 'true',
+      isUsingOfflineCache: false,
+      commandOutboxByOwner: {},
+      actuatorCommandStatusByModule: {},
+      pendingActuatorConfirmations: {},
       actuatorsByPlantId: (() => {
         try {
           return JSON.parse(localStorage.getItem('smartgarden_plant_actuators') || '{}');
@@ -547,7 +551,7 @@
       if (url.includes('/user-plants/') && ['post', 'put', 'patch', 'delete'].includes(method)) return true;
 
       // 4. Comandos manuales de actuadores (bomba de agua, nebulizador, etc.)
-      if (url.includes('/actuators/') && ['post', 'put', 'patch'].includes(method)) return true;
+      if (url.includes('/commands/') && ['post', 'put', 'patch'].includes(method)) return true;
 
       return false;
     }
@@ -561,7 +565,7 @@
       if (url.includes('/user-plants/')) {
         return method === 'delete' ? 'Eliminando maceta de la flota...' : 'Guardando tu maceta...';
       }
-      if (url.includes('/actuators/')) return 'Enviando comando a actuadores...';
+      if (url.includes('/commands/')) return 'Enviando comando al nodo...';
       if (url.includes('/modules/')) return 'Configurando módulo...';
       return 'Procesando solicitud...';
     }
@@ -980,10 +984,6 @@
       if (simulationSyncTimer) clearTimeout(simulationSyncTimer);
       simulationSyncTimer = null;
       state.simulation.active = false;
-      if (firebaseActuatorsEventSource) {
-        try { firebaseActuatorsEventSource.close(); } catch (_) {}
-        firebaseActuatorsEventSource = null;
-      }
       if (state.operator && state.operator.toLowerCase() !== 'operador') {
         localStorage.setItem('smartgarden_last_user', state.operator);
       }
@@ -1030,6 +1030,185 @@
         '"': '&quot;',
         "'": '&#39;'
       })[char]);
+    }
+
+    function getCurrentOwnerKey() {
+      return String(state.operator || localStorage.getItem('operator_user') || 'operador')
+        .trim()
+        .toLowerCase();
+    }
+
+    function readLocalStorageJson(key, fallback) {
+      try {
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
+      } catch (err) {
+        console.error(`No se pudo leer ${key} desde localStorage.`, err);
+        return fallback;
+      }
+    }
+
+    function restoreOfflineTelemetryCache(activateOfflineMode = false) {
+      const allCaches = readLocalStorageJson('sg_offline_telemetry_cache', {});
+      const cache = allCaches && typeof allCaches === 'object'
+        ? allCaches[getCurrentOwnerKey()]
+        : null;
+      if (!cache || typeof cache !== 'object') return false;
+
+      state.userPlants = Array.isArray(cache.plants) ? cache.plants : [];
+      state.telemetryByModule = cache.telemetryByModule && typeof cache.telemetryByModule === 'object'
+        ? cache.telemetryByModule
+        : {};
+      state.telemetryHistoryByModule = cache.historyByModule && typeof cache.historyByModule === 'object'
+        ? cache.historyByModule
+        : {};
+
+      if (!state.userPlants.some((plant) => String(plant.id) === String(state.selectedFleetPlantId))) {
+        state.selectedFleetPlantId = state.userPlants[0]?.id ?? null;
+        if (state.selectedFleetPlantId !== null) {
+          localStorage.setItem('smartgarden_selected_plant', state.selectedFleetPlantId);
+        }
+      }
+
+      const selectedModuleId = getPlantModuleId(getSelectedPlant());
+      state.telemetry = selectedModuleId
+        ? state.telemetryByModule[String(selectedModuleId)] || null
+        : null;
+      state.historyData = null;
+      const selectedModuleKey = selectedModuleId === null || selectedModuleId === undefined
+        ? null
+        : String(selectedModuleId);
+      state.isUsingOfflineCache = Boolean(
+        activateOfflineMode &&
+        selectedModuleKey &&
+        (state.telemetry || state.telemetryHistoryByModule[selectedModuleKey]?.length)
+      );
+      return true;
+    }
+
+    function persistOfflineTelemetryCache() {
+      const allCaches = readLocalStorageJson('sg_offline_telemetry_cache', {});
+      const cacheByOwner = allCaches && typeof allCaches === 'object' && !Array.isArray(allCaches)
+        ? allCaches
+        : {};
+      const plants = state.userPlants.map((plant) => ({
+        id: plant.id,
+        module: plant.module && typeof plant.module === 'object'
+          ? { id: plant.module.id, nodo_id: plant.module.nodo_id }
+          : plant.module,
+        module_id: plant.module_id,
+        nodo_id: plant.nodo_id,
+        nombre: plant.nombre,
+        apodo: plant.apodo,
+        nombre_comun: plant.nombre_comun,
+        especie: plant.especie,
+        imagen_url: plant.imagen_url,
+        humedad_min: plant.humedad_min,
+        temp_min: plant.temp_min,
+        temp_max: plant.temp_max,
+        dosis_riego_ml: plant.dosis_riego_ml
+      }));
+
+      cacheByOwner[getCurrentOwnerKey()] = {
+        plants,
+        telemetryByModule: state.telemetryByModule,
+        historyByModule: Object.fromEntries(
+          Object.entries(state.telemetryHistoryByModule).map(([moduleId, points]) => [
+            moduleId,
+            Array.isArray(points) ? points.slice(-18) : []
+          ])
+        ),
+        updatedAt: new Date().toISOString()
+      };
+
+      try {
+        localStorage.setItem('sg_offline_telemetry_cache', JSON.stringify(cacheByOwner));
+      } catch (err) {
+        console.error('No se pudo guardar la caché offline de telemetría.', err);
+      }
+    }
+
+    function readOfflineCommandOutbox() {
+      const stored = readLocalStorageJson('sg_offline_command_outbox', {});
+      if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {};
+
+      const allowedCommands = new Set(['bomba_agua', 'nebulizador', 'emergency_stop', 'modo_auto']);
+      const outbox = {};
+      Object.entries(stored).forEach(([owner, commands]) => {
+        if (!Array.isArray(commands)) return;
+        outbox[owner] = commands.filter((command) =>
+          command &&
+          typeof command.id === 'string' &&
+          (typeof command.moduleId === 'string' || typeof command.moduleId === 'number') &&
+          allowedCommands.has(command.command) &&
+          typeof command.value === 'boolean'
+        );
+      });
+      return outbox;
+    }
+
+    function persistOfflineCommandOutbox() {
+      try {
+        localStorage.setItem('sg_offline_command_outbox', JSON.stringify(state.commandOutboxByOwner));
+        return true;
+      } catch (err) {
+        console.error('No se pudo guardar la cola offline de comandos.', err);
+        return false;
+      }
+    }
+
+    function getCurrentOwnerOutbox() {
+      const commands = state.commandOutboxByOwner[getCurrentOwnerKey()];
+      return Array.isArray(commands) ? commands : [];
+    }
+
+    function restoreOfflineCommandStatuses() {
+      const restoredModules = new Set();
+      getCurrentOwnerOutbox().forEach((command) => {
+        const moduleKey = String(command.moduleId);
+        if (restoredModules.has(moduleKey)) return;
+        restoredModules.add(moduleKey);
+        const currentStatus = state.actuatorCommandStatusByModule[moduleKey];
+        if (currentStatus?.commandId === command.id) return;
+        state.actuatorCommandStatusByModule[moduleKey] = {
+          status: 'En cola offline',
+          detail: 'Comando pendiente de sincronización.',
+          commandId: command.id,
+          updatedAt: Date.now()
+        };
+      });
+    }
+
+    function setActuatorCommandStatus(moduleId, status, detail = '', commandId = null) {
+      if (moduleId === null || moduleId === undefined) return;
+      state.actuatorCommandStatusByModule[String(moduleId)] = {
+        status,
+        detail,
+        commandId,
+        updatedAt: Date.now()
+      };
+      updateActuatorsDOM();
+    }
+
+    function setOfflineCacheMode(enabled) {
+      state.isUsingOfflineCache = Boolean(enabled);
+      updateActuatorsDOM();
+    }
+
+    function renderOfflineTelemetryForSelectedModule() {
+      const moduleId = getPlantModuleId(getSelectedPlant());
+      const moduleKey = moduleId === null || moduleId === undefined ? null : String(moduleId);
+      state.telemetry = moduleKey ? state.telemetryByModule[moduleKey] || null : null;
+      state.historyData = null;
+      const hasCachedData = Boolean(
+        moduleKey && (state.telemetry || state.telemetryHistoryByModule[moduleKey]?.length)
+      );
+      setOfflineCacheMode(hasCachedData);
+      syncSimulatorWithActiveTelemetry();
+      updateTelemetryCardsDOM();
+      updateTwinDOM();
+      renderFleetGridDOM();
+      renderChart();
     }
 
     function canSimulateSelectedPlant() {
@@ -1145,6 +1324,7 @@
         list.push(point);
       }
       state.telemetryHistoryByModule[key] = list.slice(-18);
+      persistOfflineTelemetryCache();
     }
 
     let telemetryFetchInFlight = false;
@@ -1152,6 +1332,11 @@
 
     async function fetchTelemetry(showLoading = false) {
       if (!state.token || telemetryFetchInFlight) return;
+      if (!navigator.onLine) {
+        restoreOfflineTelemetryCache(true);
+        renderOfflineTelemetryForSelectedModule();
+        return;
+      }
       const requestToken = state.token;
       const selectedModId = getPlantModuleId(getSelectedPlant());
       if (!selectedModId) {
@@ -1222,6 +1407,8 @@
         }
 
         state.telemetry = data;
+        state.isUsingOfflineCache = false;
+        persistOfflineTelemetryCache();
         if (data) state.lastUpdated = new Date().toLocaleTimeString();
         syncSimulatorWithActiveTelemetry();
         updateSoilColor(getEffectiveTelemetry()?.sensores?.humedadSuelo || 50);
@@ -1229,6 +1416,10 @@
         renderChart();
       } catch (err) {
         console.warn('Error telemetría', err);
+        if (!err.response || !navigator.onLine) {
+          restoreOfflineTelemetryCache(true);
+          renderOfflineTelemetryForSelectedModule();
+        }
       } finally {
         if (requestId === telemetryFetchRequestId) telemetryFetchInFlight = false;
       }
@@ -1236,6 +1427,11 @@
 
     async function fetchHistory(range = state.historyRange) {
       if (!state.token) return;
+      if (!navigator.onLine) {
+        restoreOfflineTelemetryCache(true);
+        renderOfflineTelemetryForSelectedModule();
+        return;
+      }
       const requestToken = state.token;
       state.historyRange = range;
       updateHistoryRangeControlsDOM();
@@ -1262,9 +1458,15 @@
           .slice(0, 18)
           .reverse()
           .map(formatLogAsHistoryPoint);
+        state.isUsingOfflineCache = false;
+        persistOfflineTelemetryCache();
         renderChart();
       } catch (err) {
         console.warn('Error cargando historial del módulo seleccionado desde /api/telemetry/', err);
+        if (!err.response || !navigator.onLine) {
+          restoreOfflineTelemetryCache(true);
+          renderOfflineTelemetryForSelectedModule();
+        }
         renderChart();
       }
     }
@@ -1280,7 +1482,10 @@
       const parsed = parseTelemetryItem(item, state.telemetryByModule[moduleKey]?.actuadores);
       state.telemetryByModule[moduleKey] = parsed;
       appendModuleHistoryLog(moduleKey, item);
+      state.isUsingOfflineCache = false;
+      persistOfflineTelemetryCache();
       state.lastUpdated = new Date().toLocaleTimeString();
+      confirmActuatorCommandFromTelemetry(moduleKey, item);
 
       const selectedModId = getPlantModuleId(getSelectedPlant());
       if (selectedModId && String(selectedModId) === moduleKey) {
@@ -1322,6 +1527,11 @@
         }, (payload) => handleTelemetryRealtimeInsert(payload.new))
         .subscribe((status, err) => {
           realtimeConnected = status === 'SUBSCRIBED';
+          if (realtimeConnected) {
+            state.isUsingOfflineCache = false;
+            updateActuatorsDOM();
+            syncOfflineCommandOutbox();
+          }
           const apiLabel = document.getElementById('nav-api-label');
           const nodeLabel = document.getElementById('header-node-text');
           if (apiLabel) {
@@ -1356,13 +1566,17 @@
 
     async function fetchUserPlants() {
       if (!state.token) return;
+      if (!navigator.onLine) {
+        restoreOfflineTelemetryCache(true);
+        renderOfflineTelemetryForSelectedModule();
+        updateSimulationPanelDOM();
+        updateSimulatorDOM();
+        updateActuatorsDOM();
+        return;
+      }
       const requestToken = state.token;
       try {
         cleanupTelemetryRealtimeChannel();
-        state.telemetry = null;
-        state.userPlants = [];
-        state.telemetryByModule = {};
-        state.telemetryHistoryByModule = {};
         state.historyData = null;
         state.simulationsByPlant = {};
         state.simulationModuleIdsByPlant = {};
@@ -1379,6 +1593,8 @@
           imagen_url: plant.imagen_url || getSavedCatalogDetails(plant.api_species_id).imagen_url || '/SmartGarden.png',
           dosis_riego_ml: plant.dosis_riego_ml || 100,
         }));
+        state.isUsingOfflineCache = false;
+        persistOfflineTelemetryCache();
 
         // Auto-selección inteligente: mantener selección o tomar la primera
         if (state.userPlants.length > 0) {
@@ -1405,6 +1621,13 @@
         await fetchHistory(state.historyRange);
       } catch (err) {
         console.warn('Error flota plantas', err);
+        if (!err.response || !navigator.onLine) {
+          restoreOfflineTelemetryCache(true);
+          renderOfflineTelemetryForSelectedModule();
+          updateSimulationPanelDOM();
+          updateSimulatorDOM();
+          updateActuatorsDOM();
+        }
       }
     }
 
@@ -1517,16 +1740,12 @@
       return {
         ...saved,
         paradaEmergencia: Boolean(state.isGlobalEmergencyStop),
-        bombaAgua: state.isGlobalEmergencyStop
-          ? false
-          : typeof telemetryActuators.bombaAgua === 'boolean'
-            ? telemetryActuators.bombaAgua
-            : Boolean(saved.bombaAgua),
-        nebulizador: state.isGlobalEmergencyStop
-          ? false
-          : typeof telemetryActuators.nebulizador === 'boolean'
-            ? telemetryActuators.nebulizador
-            : Boolean(saved.nebulizador)
+        bombaAgua: typeof telemetryActuators.bombaAgua === 'boolean'
+          ? telemetryActuators.bombaAgua
+          : Boolean(saved.bombaAgua),
+        nebulizador: typeof telemetryActuators.nebulizador === 'boolean'
+          ? telemetryActuators.nebulizador
+          : Boolean(saved.nebulizador)
       };
     }
 
@@ -1938,83 +2157,6 @@
       return `https://smartgarden-web-react-iot-default-rtdb.firebaseio.com/telemetria/${userKey}/actual.json`;
     }
 
-    function getFirebaseActuatorsUrl() {
-      const userKey = getFirebaseUserKey();
-      return `https://smartgarden-web-react-iot-default-rtdb.firebaseio.com/telemetria/${userKey}/actuadores.json`;
-    }
-
-    async function syncActuatorsToFirebase() {
-      const selectedPlant = getSelectedPlant();
-      const plantKey = String(selectedPlant?.id || 'default');
-      const activeActs = getActivePlantActuators();
-
-      const payload = {
-        bombaAgua: Boolean(activeActs.bombaAgua),
-        nebulizador: Boolean(activeActs.nebulizador),
-        dosisRiegoMl: Number(activeActs.dosisRiegoMl || 100),
-        paradaEmergencia: Boolean(state.isGlobalEmergencyStop),
-        plantId: plantKey,
-        plantName: selectedPlant ? (selectedPlant.apodo || selectedPlant.nombre_comun || 'Maceta') : 'Maceta',
-        user: state.operator || 'operador',
-        updatedAt: new Date().toISOString()
-      };
-
-      try {
-        const actUrl = getFirebaseActuatorsUrl();
-        await fetch(actUrl, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-
-        // Sincronizar también dentro de /actual/actuadores para el stream SSE unificado
-        const actualActUrl = getFirebaseUrl().replace('.json', '/actuadores.json');
-        fetch(actualActUrl, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        }).catch(() => {});
-      } catch (err) {
-        console.warn('[Firebase Actuators Sync Error]', err);
-      }
-    }
-
-    async function fetchActuatorsFromFirebase() {
-      try {
-        const actUrl = getFirebaseActuatorsUrl();
-        const res = await fetch(actUrl);
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data && typeof data === 'object') {
-          applyRemoteActuators(data);
-        }
-      } catch (err) {
-        console.warn('[Firebase Fetch Actuators Error]', err);
-      }
-    }
-
-    function applyRemoteActuators(data) {
-      if (!data || typeof data !== 'object') return;
-
-      const isEStop = Boolean(data.paradaEmergencia);
-      state.isGlobalEmergencyStop = isEStop;
-      localStorage.setItem('smartgarden_global_estop', String(isEStop));
-
-      const selectedPlant = getSelectedPlant();
-      const plantKey = String(data.plantId || selectedPlant?.id || 'default');
-
-      const existing = state.actuatorsByPlantId[plantKey] || {};
-      state.actuatorsByPlantId[plantKey] = {
-        ...existing,
-        bombaAgua: isEStop ? false : Boolean(data.bombaAgua),
-        nebulizador: isEStop ? false : Boolean(data.nebulizador),
-        dosisRiegoMl: typeof data.dosisRiegoMl === 'number' ? data.dosisRiegoMl : (existing.dosisRiegoMl || 100)
-      };
-
-      localStorage.setItem('smartgarden_plant_actuators', JSON.stringify(state.actuatorsByPlantId));
-      updateActuatorsDOM();
-    }
-
     let isFirebaseSyncing = false;
     let pendingFirebasePayload = null;
 
@@ -2405,57 +2547,290 @@
       renderSearchResultsDOM();
     }
 
-    async function sendActuatorCommand(payload) {
-      const selectedPlant = getSelectedPlant();
-      const plantKey = String(selectedPlant?.id || 'default');
-      const modId = getPlantModuleId(selectedPlant);
+    let commandOutboxSyncInFlight = false;
 
-      // 1. Si es comando de parada de emergencia, es GLOBAL (afecta a toda la estación)
-      if (payload.paradaEmergencia !== undefined) {
-        state.isGlobalEmergencyStop = Boolean(payload.paradaEmergencia);
-        localStorage.setItem('smartgarden_global_estop', String(state.isGlobalEmergencyStop));
+    function getEmergencyStopTargets() {
+      const targets = new Map();
+      state.userPlants.forEach((plant) => {
+        const moduleId = getPlantModuleId(plant);
+        if (moduleId === null || moduleId === undefined || !getPlantNodeId(plant)) return;
+        targets.set(String(moduleId), moduleId);
+      });
+      return [...targets.values()];
+    }
 
-        if (state.isGlobalEmergencyStop) {
-          // Apagar bombas y nebulizadores de todas las macetas por seguridad
-          Object.keys(state.actuatorsByPlantId).forEach(k => {
-            if (state.actuatorsByPlantId[k]) {
-              state.actuatorsByPlantId[k].bombaAgua = false;
-              state.actuatorsByPlantId[k].nebulizador = false;
-            }
-          });
-        }
-        localStorage.setItem('smartgarden_plant_actuators', JSON.stringify(state.actuatorsByPlantId));
-        updateActuatorsDOM();
-        syncActuatorsToFirebase();
-        try { await api.post('/api/actuators/', payload); } catch (_) {}
-        return;
+    function getTelemetryActuatorValue(item, command) {
+      const actuators = item?.actuadores && typeof item.actuadores === 'object'
+        ? item.actuadores
+        : {};
+      if (command === 'bomba_agua') {
+        if (typeof item?.bomba_agua === 'boolean') return item.bomba_agua;
+        if (typeof actuators.bomba_agua === 'boolean') return actuators.bomba_agua;
+        return typeof actuators.bombaAgua === 'boolean' ? actuators.bombaAgua : undefined;
+      }
+      if (command === 'nebulizador') {
+        if (typeof item?.nebulizador === 'boolean') return item.nebulizador;
+        return typeof actuators.nebulizador === 'boolean' ? actuators.nebulizador : undefined;
+      }
+      return undefined;
+    }
+
+    function confirmActuatorCommandFromTelemetry(moduleKey, item) {
+      const pending = state.pendingActuatorConfirmations[moduleKey];
+      if (!pending) return;
+      const reportedValue = getTelemetryActuatorValue(item, pending.command);
+      if (typeof reportedValue !== 'boolean' || reportedValue !== pending.value) return;
+
+      const baselineTimestamp = pending.baselineTimestamp;
+      const eventTimestamp = getTelemetryTimestamp(item);
+      if (
+        Number.isFinite(baselineTimestamp) &&
+        Number.isFinite(eventTimestamp) &&
+        eventTimestamp <= baselineTimestamp
+      ) return;
+
+      pending.confirmed = true;
+      const currentStatus = state.actuatorCommandStatusByModule[moduleKey];
+      if (currentStatus?.commandId === pending.commandId) {
+        setActuatorCommandStatus(
+          moduleKey,
+          'Confirmado',
+          'El estado del actuador coincide con el último evento de Supabase Realtime.',
+          pending.commandId
+        );
+        if (pending.responseReceived) delete state.pendingActuatorConfirmations[moduleKey];
+      }
+    }
+
+    function enqueueActuatorCommands(moduleIds, command, value) {
+      const owner = getCurrentOwnerKey();
+      const queue = getCurrentOwnerOutbox();
+      const newCommands = moduleIds.map((moduleId) => ({
+        id: window.crypto?.randomUUID
+          ? window.crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        moduleId,
+        command,
+        value,
+        createdAt: new Date().toISOString()
+      }));
+      state.commandOutboxByOwner[owner] = [...queue, ...newCommands];
+      if (!persistOfflineCommandOutbox()) {
+        state.commandOutboxByOwner[owner] = queue;
+        moduleIds.forEach((moduleId) => setActuatorCommandStatus(
+          moduleId,
+          'Error',
+          'No se pudo persistir el comando offline; no se enviará.',
+          null
+        ));
+        return false;
       }
 
-      // 2. Si la parada de emergencia está activa, bloquear activación
-      if (state.isGlobalEmergencyStop) {
-        return;
-      }
+      newCommands.forEach((queuedCommand) => setActuatorCommandStatus(
+        queuedCommand.moduleId,
+        navigator.onLine ? 'Enviando...' : 'En cola offline',
+        navigator.onLine ? 'Comando guardado en la cola antes del envío.' : 'Se enviará al recuperar la conexión.',
+        queuedCommand.id
+      ));
+      return true;
+    }
 
-      // 3. Comando específico para la maceta activa seleccionada
-      const current = state.actuatorsByPlantId[plantKey] || {
-        bombaAgua: false,
-        nebulizador: false,
-        dosisRiegoMl: selectedPlant?.dosis_riego_ml || 100
-      };
-      state.actuatorsByPlantId[plantKey] = {
-        ...current,
-        ...payload
-      };
-      localStorage.setItem('smartgarden_plant_actuators', JSON.stringify(state.actuatorsByPlantId));
-
-      updateActuatorsDOM();
-      syncActuatorsToFirebase();
+    async function syncOfflineCommandOutbox() {
+      if (commandOutboxSyncInFlight || !navigator.onLine || !state.token) return;
+      commandOutboxSyncInFlight = true;
+      const owner = getCurrentOwnerKey();
+      let sentAny = false;
 
       try {
-        await api.post('/api/actuators/', { ...payload, module: modId });
-      } catch (err) {
-        console.warn('Actuadores operando en modo simulación frontend (API no disponible)', err);
+        while (getCurrentOwnerOutbox().length > 0 && navigator.onLine && state.token) {
+          const command = getCurrentOwnerOutbox()[0];
+          const moduleKey = String(command.moduleId);
+          if (command.command === 'bomba_agua' || command.command === 'nebulizador') {
+            const currentTelemetry = state.telemetryByModule[moduleKey];
+            state.pendingActuatorConfirmations[moduleKey] = {
+              commandId: command.id,
+              command: command.command,
+              value: command.value,
+              baselineTimestamp: getTelemetryTimestamp(currentTelemetry),
+              confirmed: false,
+              responseReceived: false
+            };
+          }
+          setActuatorCommandStatus(moduleKey, 'Enviando...', 'Enviando el siguiente comando pendiente.', command.id);
+
+          try {
+            await api.post(
+              `/api/modules/${encodeURIComponent(command.moduleId)}/commands/`,
+              { comando: command.command, valor: command.value },
+              { skipLoading: true }
+            );
+
+            const currentQueue = getCurrentOwnerOutbox();
+            let outboxPersisted = true;
+            if (currentQueue[0]?.id === command.id) {
+              state.commandOutboxByOwner[owner] = currentQueue.slice(1);
+              outboxPersisted = persistOfflineCommandOutbox();
+            }
+            if (!outboxPersisted) {
+              setActuatorCommandStatus(
+                moduleKey,
+                'Error',
+                'Django respondió correctamente, pero localStorage no pudo actualizar la cola; revisa antes de volver a enviar.',
+                command.id
+              );
+              break;
+            }
+
+            if (command.command === 'emergency_stop' && command.value) {
+              state.isGlobalEmergencyStop = true;
+              localStorage.setItem('smartgarden_global_estop', 'true');
+            } else if (
+              command.command === 'emergency_stop' &&
+              !command.value &&
+              !getCurrentOwnerOutbox().some((pending) =>
+                pending.command === 'emergency_stop' && pending.value === false
+              )
+            ) {
+              state.isGlobalEmergencyStop = false;
+              localStorage.setItem('smartgarden_global_estop', 'false');
+            }
+
+            const pending = state.pendingActuatorConfirmations[moduleKey];
+            const previousStatus = state.actuatorCommandStatusByModule[moduleKey];
+            if (pending?.commandId === command.id) {
+              pending.responseReceived = true;
+            }
+            if (previousStatus?.commandId === command.id && pending?.confirmed) {
+              setActuatorCommandStatus(
+                moduleKey,
+                'Confirmado',
+                'El estado del actuador coincide con Supabase Realtime.',
+                command.id
+              );
+              delete state.pendingActuatorConfirmations[moduleKey];
+            } else {
+              setActuatorCommandStatus(
+                moduleKey,
+                'Enviado al nodo',
+                'Django aceptó el comando; esperando confirmación de telemetría.',
+                command.id
+              );
+            }
+            sentAny = true;
+          } catch (err) {
+            const networkFailure = !err.response || !navigator.onLine;
+            const detail = err.response?.data?.detail || err.response?.data?.error || err.message;
+            setActuatorCommandStatus(
+              moduleKey,
+              networkFailure ? 'En cola offline' : 'Error',
+              networkFailure
+                ? 'No hubo respuesta de red; el comando permanece en la cola.'
+                : `Django rechazó el comando (${err.response.status}). ${detail || ''}`,
+              command.id
+            );
+            console.error('No se pudo sincronizar el comando de actuador; permanece en el outbox.', err);
+            break;
+          }
+        }
+      } finally {
+        commandOutboxSyncInFlight = false;
+        updateActuatorsDOM();
       }
+
+      if (sentAny) {
+        await fetchTelemetry(false);
+        await fetchHistory(state.historyRange);
+      }
+    }
+
+    async function sendActuatorCommand(payload) {
+      const selectedPlant = getSelectedPlant();
+      const selectedModuleId = getPlantModuleId(selectedPlant);
+      const plantKey = String(selectedPlant?.id || 'default');
+      const hasDose = Number.isFinite(Number(payload?.dosisRiegoMl));
+      const doseOnly = hasDose &&
+        typeof payload?.bombaAgua !== 'boolean' &&
+        typeof payload?.nebulizador !== 'boolean' &&
+        typeof payload?.paradaEmergencia !== 'boolean' &&
+        typeof payload?.modoAuto !== 'boolean';
+
+      if (hasDose) {
+        const current = state.actuatorsByPlantId[plantKey] || {};
+        state.actuatorsByPlantId[plantKey] = {
+          ...current,
+          dosisRiegoMl: Number(payload.dosisRiegoMl)
+        };
+        localStorage.setItem('smartgarden_plant_actuators', JSON.stringify(state.actuatorsByPlantId));
+      }
+
+      let command;
+      let value;
+      let targets;
+      if (typeof payload?.paradaEmergencia === 'boolean') {
+        command = 'emergency_stop';
+        value = payload.paradaEmergencia;
+        targets = getEmergencyStopTargets();
+        if (targets.length === 0) {
+          const err = new Error('No hay módulos con nodo_id para enviar el E-STOP global.');
+          setActuatorCommandStatus(selectedModuleId, 'Error', err.message);
+          console.error(err);
+          return;
+        }
+        if (value) {
+          state.isGlobalEmergencyStop = true;
+          localStorage.setItem('smartgarden_global_estop', 'true');
+        }
+      } else if (typeof payload?.bombaAgua === 'boolean') {
+        command = 'bomba_agua';
+        value = payload.bombaAgua;
+        targets = selectedModuleId === null || selectedModuleId === undefined ? [] : [selectedModuleId];
+      } else if (typeof payload?.nebulizador === 'boolean') {
+        command = 'nebulizador';
+        value = payload.nebulizador;
+        targets = selectedModuleId === null || selectedModuleId === undefined ? [] : [selectedModuleId];
+      } else if (typeof payload?.modoAuto === 'boolean') {
+        command = 'modo_auto';
+        value = payload.modoAuto;
+        targets = selectedModuleId === null || selectedModuleId === undefined ? [] : [selectedModuleId];
+      } else if (doseOnly) {
+        setActuatorCommandStatus(
+          selectedModuleId,
+          'Ajuste local',
+          'La dosis se guardó en este navegador; Django aún no define un comando para dosis.'
+        );
+        return;
+      } else {
+        const err = new Error('El comando solicitado no está soportado por el endpoint de módulos.');
+        setActuatorCommandStatus(selectedModuleId, 'Error', err.message);
+        console.error(err);
+        return;
+      }
+
+      if (targets.length === 0) {
+        const err = new Error('La planta seleccionada no tiene un módulo asociado.');
+        setActuatorCommandStatus(selectedModuleId, 'Error', err.message);
+        console.error(err);
+        return;
+      }
+
+      if (
+        state.isGlobalEmergencyStop &&
+        command !== 'emergency_stop'
+      ) {
+        const err = new Error('Comando bloqueado mientras el E-STOP global siga activo.');
+        setActuatorCommandStatus(selectedModuleId, 'Error', err.message);
+        console.error(err);
+        return;
+      }
+
+      if (command === 'emergency_stop' && value === false) {
+        state.isGlobalEmergencyStop = true;
+        localStorage.setItem('smartgarden_global_estop', 'true');
+      }
+
+      if (!enqueueActuatorCommands(targets, command, value)) return;
+      updateActuatorsDOM();
+      await syncOfflineCommandOutbox();
     }
 
     async function savePlantConfig(e) {
@@ -2584,55 +2959,37 @@
       }
     }
 
-    let firebaseActuatorsEventSource = null;
-
-    function initFirebaseActuatorsSync() {
-      if (firebaseActuatorsEventSource) {
-        try { firebaseActuatorsEventSource.close(); } catch (_) {}
-        firebaseActuatorsEventSource = null;
-      }
-
-      if (!state.token) return;
-
-      try {
-        const actUrl = getFirebaseActuatorsUrl();
-        firebaseActuatorsEventSource = new EventSource(actUrl);
-
-        const handleActData = (rawText) => {
-          try {
-            const payload = JSON.parse(rawText);
-            const data = (payload && payload.data !== undefined) ? payload.data : payload;
-            if (data && typeof data === 'object') {
-              applyRemoteActuators(data);
-            }
-          } catch (e) {
-            console.warn('[Firebase Actuators Parse Error]', e);
-          }
-        };
-
-        firebaseActuatorsEventSource.addEventListener('put', (e) => handleActData(e.data));
-        firebaseActuatorsEventSource.addEventListener('patch', (e) => handleActData(e.data));
-        firebaseActuatorsEventSource.onerror = () => {};
-      } catch (err) {
-        console.warn('[Firebase Actuators EventSource Init Error]', err);
-      }
-    }
-
     function initDashboardData() {
       cleanupTelemetryRealtimeChannel();
+      state.commandOutboxByOwner = readOfflineCommandOutbox();
+      restoreOfflineCommandStatuses();
+      restoreOfflineTelemetryCache(!navigator.onLine);
+      if (state.telemetry || state.userPlants.length) {
+        updateTelemetryCardsDOM();
+        updateActuatorsDOM();
+        renderChart();
+      }
       fetchUserPlants();
-      initFirebaseActuatorsSync();
-      fetchActuatorsFromFirebase();
       state.searchResults = [];
       state.searchQuery = '';
       state.isSearching = false;
       renderSearchResultsDOM();
       if (state.pollInterval) clearInterval(state.pollInterval);
       state.pollInterval = setInterval(() => {
-        if (!realtimeConnected) fetchTelemetry(false);
+        if (navigator.onLine && !realtimeConnected) fetchTelemetry(false);
       }, 45000);
       setTimeout(() => initThreeJs(), 150);
     }
+
+    window.addEventListener('online', () => {
+      syncOfflineCommandOutbox();
+      fetchTelemetry(false);
+      fetchHistory(state.historyRange);
+    });
+
+    window.addEventListener('offline', () => {
+      renderOfflineTelemetryForSelectedModule();
+    });
 
     // ==========================================
     // GEMELO DIGITAL 3D (THREE.JS) - ENCUADRE COMPLETO
@@ -4081,6 +4438,11 @@
       const a = getActivePlantActuators();
       const isOled = state.theme === 'oled';
       const isEStop = a.paradaEmergencia;
+      const selectedModuleId = getPlantModuleId(getSelectedPlant());
+      const commandStatus = selectedModuleId === null || selectedModuleId === undefined
+        ? null
+        : state.actuatorCommandStatusByModule[String(selectedModuleId)];
+      const pendingCommandCount = getCurrentOwnerOutbox().length;
 
       // Actualizar contadores del resumen superior en vivo
       const actCountEl = document.getElementById('header-actuators-count');
@@ -4090,26 +4452,65 @@
       }
       const nodeStatusEl = document.getElementById('header-node-text');
       if (nodeStatusEl) {
-        nodeStatusEl.innerText = realtimeConnected ? 'Realtime' : state.telemetry ? 'REST' : 'Esperando';
+        nodeStatusEl.innerText = state.isUsingOfflineCache
+          ? 'Offline'
+          : realtimeConnected ? 'Realtime' : state.telemetry ? 'REST' : 'Esperando';
       }
       const navApiLabel = document.getElementById('nav-api-label');
       if (navApiLabel) {
-        navApiLabel.innerText = realtimeConnected
-          ? 'Supabase Realtime: Conectado'
-          : state.telemetry ? 'API REST: Respaldo' : 'Esperando telemetría';
+        navApiLabel.innerText = state.isUsingOfflineCache
+          ? 'Modo Offline (caché)'
+          : realtimeConnected
+            ? 'Supabase Realtime: Conectado'
+            : state.telemetry ? 'API REST: Respaldo' : 'Esperando telemetría';
+      }
+      const navApiDot = document.getElementById('nav-api-dot');
+      if (navApiDot) {
+        navApiDot.className = state.isUsingOfflineCache
+          ? 'w-2 h-2 rounded-full bg-[#A0AEC0]'
+          : 'w-2 h-2 rounded-full bg-[#2ECC71] animate-pulse';
       }
 
       container.innerHTML = `
         <div class="flex items-center justify-between mb-4">
           <div>
             <h4 class="text-xs font-bold uppercase tracking-wider">Actuadores & Parada de Emergencia</h4>
-            <p class="text-[11px] text-[#718096]">Supervisión remota de relés en tiempo real</p>
+            <p class="text-[11px] text-[#718096]">Comandos autenticados vía Django · confirmación por telemetría</p>
           </div>
-          <span class="text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
-            isEStop ? 'bg-[#E53E3E] text-white' : 'bg-[#2ECC71]/15 text-[#2ECC71]'
-          }">
-            ${isEStop ? 'FAIL-SAFE ACTIVO' : 'SISTEMA SEGURO'}
-          </span>
+          <div class="flex flex-wrap items-center justify-end gap-1.5">
+            ${state.isUsingOfflineCache ? `
+              <span class="text-[9px] font-semibold px-2 py-1 rounded-full bg-[#EDF2F7] text-[#4A5568]">
+                Modo Offline (datos en caché)
+              </span>
+            ` : ''}
+            ${pendingCommandCount > 0 ? `
+              <span class="text-[9px] font-bold px-2 py-1 rounded-full bg-[#FEF3C7] text-[#92400E]" aria-live="polite">
+                ${pendingCommandCount} comando${pendingCommandCount === 1 ? '' : 's'} pendiente${pendingCommandCount === 1 ? '' : 's'}
+              </span>
+            ` : ''}
+            <button type="button" onclick="sendActuatorCommand({ modoAuto: true })"
+              ${isEStop || selectedModuleId === null || selectedModuleId === undefined ? 'disabled' : ''}
+              class="text-[9px] font-bold px-2.5 py-1.5 rounded-lg border border-[#2ECC71]/40 text-[#2ECC71] hover:bg-[#2ECC71]/10 disabled:opacity-40 disabled:cursor-not-allowed">
+              Volver a Automático
+            </button>
+            <span class="text-[9px] font-bold px-2.5 py-1 rounded-full ${
+              isEStop ? 'bg-[#E53E3E] text-white' : 'bg-[#2ECC71]/15 text-[#2ECC71]'
+            }">
+              ${isEStop ? 'E-STOP SOLICITADO' : 'SISTEMA SEGURO'}
+            </span>
+          </div>
+        </div>
+
+        <div class="mb-3 rounded-xl px-3 py-2 text-[10px] ${
+          commandStatus?.status === 'Error'
+            ? 'bg-[#FFF5F5] text-[#C53030]'
+            : commandStatus?.status === 'Confirmado'
+              ? 'bg-[#F0FFF4] text-[#276749]'
+              : 'bg-[#F7FAFC] text-[#4A5568]'
+        }" role="status" aria-live="polite">
+          <span class="font-bold">Comando:</span>
+          <span>${escapeHtml(commandStatus?.status || 'Sin comandos recientes')}</span>
+          ${commandStatus?.detail ? `<span class="ml-1">${escapeHtml(commandStatus.detail)}</span>` : ''}
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -4190,7 +4591,7 @@
           <div class="flex items-center gap-2">
             <i data-lucide="alert-octagon" class="w-4 h-4 text-[#E53E3E]"></i>
             <span class="text-xs font-semibold ${isEStop ? 'text-[#E53E3E]' : ''}">
-              ${isEStop ? 'E-STOP ACTIVO: Energía Cortada' : 'Parada de Emergencia (E-STOP)'}
+              ${isEStop ? 'E-STOP solicitado a los módulos físicos' : 'Parada de Emergencia global (E-STOP)'}
             </span>
           </div>
           <button onclick="sendActuatorCommand({ paradaEmergencia: ${!isEStop} })"
@@ -4480,6 +4881,17 @@
     // ==========================================
     // RENDERIZADO DE BÚSQUEDA CON VISTA PREVIA HOVER
     // ==========================================
+    function getSafeSearchImageUrl(value) {
+      if (typeof value !== 'string' || !value.trim()) return '/SmartGarden.png';
+      try {
+        const url = new URL(value.trim(), window.location.origin);
+        return ['http:', 'https:'].includes(url.protocol) ? url.href : '/SmartGarden.png';
+      } catch (err) {
+        console.warn('Se descartó una URL de imagen inválida del catálogo botánico.', err);
+        return '/SmartGarden.png';
+      }
+    }
+
     function renderSearchResultsDOM() {
       const container = document.getElementById('search-results-container');
       if (!container) return;
@@ -4507,58 +4919,74 @@
         if (state.searchError) {
           container.innerHTML = `
             <div class="col-span-full p-8 text-center text-xs text-[#C53030]">
-              ${state.searchError}
+              ${escapeHtml(state.searchError)}
             </div>
           `;
           return;
         }
         container.innerHTML = `
           <div class="col-span-full p-8 text-center text-xs text-[#718096]">
-            No se encontraron especies botánicas para "${state.searchQuery}". Intenta con otro término.
+            No se encontraron especies botánicas para "${escapeHtml(state.searchQuery)}". Intenta con otro término.
           </div>
         `;
         return;
       }
 
-      container.innerHTML = state.searchResults.map(p => `
+      container.innerHTML = state.searchResults.map((p) => {
+        const id = escapeHtml(p.id ?? '');
+        const commonName = escapeHtml(p.nombre_comun ?? '');
+        const species = escapeHtml(p.especie ?? '');
+        const family = escapeHtml(p.familia ?? '');
+        const imageUrl = escapeHtml(getSafeSearchImageUrl(p.imagen_url));
+        const synonyms = Array.isArray(p.sinonimos_cientificos)
+          ? p.sinonimos_cientificos
+          : [];
+        const humidityMin = escapeHtml(p.humedad_min || 30);
+        const tempMin = escapeHtml(p.temp_min || 12);
+        const tempMax = escapeHtml(p.temp_max || 32);
+        const lightRequirement = escapeHtml(p.luz_optima || 'Luz indirecta o filtrada');
+        return `
         <div class="${itemBg} border rounded-2xl p-4 shadow-xs hover:shadow-md transition-all flex flex-col justify-between group relative">
           <div>
             <!-- Contenedor de Imagen con expansión suave hacia afuera al pasar el cursor -->
             <div class="relative w-full h-44 rounded-xl overflow-hidden mb-3 bg-gray-100">
-              <img src="${p.imagen_url}" alt="${p.nombre_comun}" class="w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-300 ease-out">
+              <img src="${imageUrl}" alt="${commonName}" class="w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-300 ease-out">
             </div>
 
-            <h4 class="text-xs font-bold line-clamp-1">${p.nombre_comun}</h4>
+            <h4 class="text-xs font-bold line-clamp-1">${commonName}</h4>
             <div class="mt-0.5">
-              <p class="text-[11px] text-[#2ECC71] italic font-semibold line-clamp-1" title="Nombre científico principal">${p.especie}</p>
-              ${p.sinonimos_cientificos && p.sinonimos_cientificos.length > 1 ? `
-                <div class="text-[10px] text-[#888888] mt-1 line-clamp-2" title="Sinónimos y nombres científicos aceptados: ${p.sinonimos_cientificos.join(', ')}">
+              <p class="text-[11px] text-[#2ECC71] italic font-semibold line-clamp-1" title="Nombre científico principal">${species}</p>
+              ${synonyms.length > 1 ? `
+                <div class="text-[10px] text-[#888888] mt-1 line-clamp-2" title="Sinónimos y nombres científicos aceptados: ${escapeHtml(synonyms.join(', '))}">
                   <span class="text-[9.5px] font-semibold text-[#666666] not-italic">Sinónimos: </span>
-                  ${p.sinonimos_cientificos.slice(1).map(s => `<span class="inline-block px-1.5 py-0.2 rounded bg-[#2ECC71]/10 text-[#2ECC71] mr-1 mb-0.5 border border-[#2ECC71]/20 font-medium italic text-[10px]">${s}</span>`).join('')}
+                  ${synonyms.slice(1).map((synonym) => `<span class="inline-block px-1.5 py-0.2 rounded bg-[#2ECC71]/10 text-[#2ECC71] mr-1 mb-0.5 border border-[#2ECC71]/20 font-medium italic text-[10px]">${escapeHtml(synonym)}</span>`).join('')}
                 </div>
               ` : ''}
             </div>
-            <p class="text-[10px] text-[#A0AEC0] mt-1">${p.familia}</p>
+            <p class="text-[10px] text-[#A0AEC0] mt-1">${family}</p>
 
             <!-- Ficha de Condiciones Óptimas Recomendadas -->
             <div class="mt-2.5 pt-2 border-t border-inherit grid grid-cols-2 gap-1.5 text-[10px]">
               <div class="flex items-center gap-1 text-[#2B6CB0] font-semibold" title="Humedad mínima del suelo recomendada">
                 <span>💧 Mín:</span>
-                <span class="font-bold">${p.humedad_min || 30}% H</span>
+                <span class="font-bold">${humidityMin}% H</span>
               </div>
               <div class="flex items-center gap-1 text-[#E65100] font-semibold" title="Rango de temperatura óptimo">
                 <span>🌡️ Temp:</span>
-                <span class="font-bold">${p.temp_min || 12}°C - ${p.temp_max || 32}°C</span>
+                <span class="font-bold">${tempMin}°C - ${tempMax}°C</span>
               </div>
               <div class="col-span-2 flex items-center gap-1 text-[#D69E2E] font-semibold truncate" title="Requerimiento lumínico">
                 <span>☀️ Luz:</span>
-                <span class="font-bold truncate">${p.luz_optima || 'Luz indirecta o filtrada'}</span>
+                <span class="font-bold truncate">${lightRequirement}</span>
               </div>
             </div>
 
             <!-- Botón directo de consulta a la IA para condiciones óptimas -->
             <button type="button"
-              onclick="event.stopPropagation(); askFloraBotAboutPlant('${String(p.id).replace(/'/g, "\\'")}', '${(p.nombre_comun || '').replace(/'/g, "\\'")}', '${(p.especie || '').replace(/'/g, "\\'")}')"
+              data-ask-florabot
+              data-plant-id="${id}"
+              data-plant-name="${commonName}"
+              data-plant-species="${species}"
               class="mt-3 w-full py-2 px-2.5 rounded-xl border border-[#2ECC71]/35 bg-[#2ECC71]/10 hover:bg-[#2ECC71]/20 text-[#2ECC71] text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-2xs"
               title="Preguntar a FloraBot las condiciones óptimas de cultivo y cuidado">
               <i data-lucide="sparkles" class="w-3.5 h-3.5 text-[#2ECC71] shrink-0"></i>
@@ -4567,13 +4995,32 @@
           </div>
 
           <button type="button"
-            onclick="event.stopPropagation(); openPlantModal('${String(p.id).replace(/'/g, "\\'")}')"
+            data-open-plant
+            data-plant-id="${id}"
             class="mt-2.5 w-full py-2 bg-[#2ECC71] hover:bg-[#27AE60] text-white text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs">
             <i data-lucide="sliders" class="w-3.5 h-3.5"></i>
             <span>Ajustar Parámetros</span>
           </button>
         </div>
-      `).join('');
+      `;
+      }).join('');
+
+      container.querySelectorAll('[data-ask-florabot]').forEach((button) => {
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          askFloraBotAboutPlant(
+            button.dataset.plantId,
+            button.dataset.plantName,
+            button.dataset.plantSpecies
+          );
+        });
+      });
+      container.querySelectorAll('[data-open-plant]').forEach((button) => {
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          openPlantModal(button.dataset.plantId);
+        });
+      });
 
       lucide.createIcons();
     }
