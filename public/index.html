@@ -4644,6 +4644,12 @@
       const selectedModuleId = getPlantModuleId(getSelectedPlant());
       const bombaLocked = isActuatorToggleLocked('bombaAgua');
       const nebulizadorLocked = isActuatorToggleLocked('nebulizador');
+      const actuatorLoadingIndicator = `
+        <svg class="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+          <path class="opacity-75" fill="currentColor" d="M12 2a10 10 0 0110 10h-4a6 6 0 00-6-6V2z"></path>
+        </svg>
+      `;
       const commandStatus = selectedModuleId === null || selectedModuleId === undefined
         ? null
         : state.actuatorCommandStatusByModule[String(selectedModuleId)];
@@ -4730,10 +4736,13 @@
               </span>
             </div>
             <button onclick="toggleActuatorFromConfirmedState('bombaAgua')" ${isEStop || bombaLocked ? 'disabled' : ''}
+              aria-busy="${bombaLocked}"
               class="w-full py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-all ${
                 a.bombaAgua ? 'bg-[#FED7D7] text-[#C53030]' : 'bg-[#2ECC71] text-white'
               }">
-              ${a.bombaAgua ? 'Detener Bomba' : 'Activar Bomba'}
+              ${bombaLocked
+                ? `<span class="inline-flex items-center justify-center gap-2">${actuatorLoadingIndicator}<span>Actualizando...</span></span>`
+                : a.bombaAgua ? 'Detener Bomba' : 'Activar Bomba'}
             </button>
           </div>
 
@@ -4748,10 +4757,13 @@
               </span>
             </div>
             <button onclick="toggleActuatorFromConfirmedState('nebulizador')" ${isEStop || nebulizadorLocked ? 'disabled' : ''}
+              aria-busy="${nebulizadorLocked}"
               class="w-full py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-all ${
                 a.nebulizador ? 'bg-[#FED7D7] text-[#C53030]' : 'bg-[#3182CE] text-white'
               }">
-              ${a.nebulizador ? 'Apagar Niebla' : 'Iniciar Niebla'}
+              ${nebulizadorLocked
+                ? `<span class="inline-flex items-center justify-center gap-2">${actuatorLoadingIndicator}<span>Actualizando...</span></span>`
+                : a.nebulizador ? 'Apagar Niebla' : 'Iniciar Niebla'}
             </button>
           </div>
 
