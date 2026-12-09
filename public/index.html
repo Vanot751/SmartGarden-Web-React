@@ -2828,7 +2828,14 @@
             if (pending?.commandId === command.id) {
               pending.responseReceived = true;
             }
-            if (pending?.commandId === command.id && pending.confirmed) {
+            if (command.command === 'emergency_stop' || command.command === 'modo_auto') {
+              setActuatorCommandStatus(
+                moduleKey,
+                'Enviado al nodo',
+                'Django aceptó el comando; esperando actualización de telemetría.',
+                command.id
+              );
+            } else if (pending?.commandId === command.id && pending.confirmed) {
               setActuatorCommandStatus(
                 moduleKey,
                 'Confirmado',
