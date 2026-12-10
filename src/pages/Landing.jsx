@@ -485,7 +485,7 @@ export default function Landing() {
                 Registrarse
               </Link>
               <a
-                href="/SmarGardenApp.apk"
+                href="/SmartGarden.apk"
                 download="SmartGarden.apk"
                 className={`group inline-flex h-12 items-center justify-center gap-2 rounded-2xl border px-5 text-sm font-bold whitespace-nowrap transition-all duration-300 hover:-translate-y-0.5 ${
                   isOled ? 'border-[#2ECC71]/30 bg-[#102018] text-[#78DFA3] hover:border-[#2ECC71] hover:bg-[#15321F]' : 'border-[#B8DFC5] bg-[#EAF7EE] text-[#237A43] hover:border-[#2ECC71] hover:bg-[#DDF2E5]'

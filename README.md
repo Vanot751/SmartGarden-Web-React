@@ -70,7 +70,7 @@ Portal web interactivo para la supervisión y gestión de cultivos botánicos in
 - **Jerarquía Tipográfica Equilibrada**: Valores numéricos y estados con escala visual balanceada (`text-lg sm:text-xl font-bold`) y badges verdes anclados (`whitespace-nowrap flex-shrink-0`) con alineación simétrica uniforme.
 - **Botón de Exploración con Efecto Latido**: Animación `animate-heartbeat` con contorno rojo pulsante y feedback táctil.
 - **Insignias de Confianza Centradas**: Disposición multicanal centrada para *Acceso seguro*, *Datos en tiempo real* y *Multi planta*.
-- **Descarga Directa de APK**: Enlace optimizado con headers de tipo MIME para instalar la aplicación nativa Android (`/SmarGardenApp.apk`).
+- **Descarga Directa de APK**: Enlace optimizado con headers de tipo MIME para instalar la aplicación nativa Android (`/SmartGarden.apk`).
 - **Pie de Página Institucional**: Créditos oficiales centrados reconociendo a los desarrolladores y la institución educativa (INACAP 2026).
 
 ### 10. Enrutamiento Inteligente con Redirección de Sesión
